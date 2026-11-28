@@ -63,17 +63,41 @@ enum ProjectBuildNumber {
 /// Empreinte actuelle des sources d'un projet, calculée comme le fait son script `Scripts/build-number.sh` :
 /// la commande `hash=$(…)` de ce script est exécutée seule, sans toucher au compteur.
 nonisolated enum SourceFingerprint {
-    /// Durée de réutilisation d'un calcul : les projets sont examinés toutes les 5 secondes.
-    private static let lifetime: TimeInterval = 8
+    /// Durée de réutilisation d'un calcul : courte sans surveillance des fichiers ; longue avec elle, qui périme
+    /// le calcul à chaque changement (ce délai n'est alors qu'un filet de sécurité).
+    private static var lifetime: TimeInterval { isWatched ? 300 : 8 }
+    nonisolated(unsafe) private static var watched = false
+    /// Change à chaque péremption : un calcul commencé avant n'est pas retenu.
+    nonisolated(unsafe) private static var generation = 0
+
+    static var isWatched: Bool {
+        get { lock.withLock { watched } }
+        set { lock.withLock { watched = newValue } }
+    }
+
+    /// Périme les calculs des projets contenant l'un de ces chemins ; tous si `paths` est nil.
+    static func invalidate(containing paths: [String]?) {
+        lock.withLock {
+            generation += 1
+            guard let paths else { return cache = [:] }
+            cache = cache.filter { folder, _ in
+                let prefix = folder.resolvingSymlinksInPath().path + "/"
+                return !paths.contains { $0.hasPrefix(prefix) }
+            }
+        }
+    }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [URL: (state: String, date: Date, value: String?)] = [:]
 
     /// `state` est le contenu de `.build-number` : une compilation le change et périme le calcul précédent.
     static func current(folder: URL, state: String) -> String? {
-        let cached = lock.withLock { cache[folder] }
+        let lifetime = Self.lifetime
+        let (cached, before) = lock.withLock { (cache[folder], generation) }
         if let cached, cached.state == state, Date().timeIntervalSince(cached.date) < lifetime { return cached.value }
         let value = compute(folder: folder)
-        lock.withLock { cache[folder] = (state, Date(), value) }
+        lock.withLock {
+            if generation == before { cache[folder] = (state, Date(), value) }
+        }
         return value
     }
 

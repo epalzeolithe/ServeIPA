@@ -162,3 +162,13 @@
 ## 2026-11-28 — Emplacements des projets mémorisés
 
 - La détection des builds plus récents réutilise l'emplacement trouvé (5 min ; 1 min pour une app sans projet ; recherche immédiate si le projet a disparu). Recompilation, commit et push refont toujours la recherche.
+
+## 2026-11-28 — Surveillance du dossier des projets
+
+- FSEvents, changements regroupés sur 2 s. Ignorés : dossier des exports, dossiers de compilation et de dépendances, objets et verrous git. Un changement de source périme l'empreinte du seul projet touché et relance la détection (et la recherche de mise à jour du serveur si c'est ServeIPA) ; un changement de références ou d'index git relance la lecture des dates.
+- Filets de sécurité avec surveillance : empreinte 5 min, dates git 5 min, mise à jour du serveur 60 s. Si la surveillance échoue : anciens délais (8 s, 30 s, 10 s).
+
+## 2026-11-28 — Schémas d'URL du client tenus à jour
+
+- ServeIPA ajoute à `Configuration/Client-Info.plist` les schémas (`LSApplicationQueriesSchemes`) du dernier build de chaque app iOS servie. Ajout seulement, schémas système et de connexion écartés, 50 au plus, aucune écriture pendant une compilation ou un prompt sur ServeIPA.
+- L'écriture modifie les sources : le numéro de build avance et une mise à jour est proposée, par le mécanisme existant. Une app sans schéma d'URL reste indétectable.

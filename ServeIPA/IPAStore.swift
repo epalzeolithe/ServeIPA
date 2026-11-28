@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import ImageIO
 import Observation
+import OSLog
 import ServiceManagement
 
 @MainActor
@@ -380,6 +381,7 @@ final class IPAStore {
         }
         server?.update(builds: builds, rootURL: folderURL, publicURL: serverURL)
         Task { await updateNewerProjectBuilds() }
+        Task { await declareClientSchemes() }
     }
 
     /// Numéro de build du projet, par identifiant de build, pour les releases dont le projet est plus récent.
@@ -388,6 +390,12 @@ final class IPAStore {
     private var projectGitDates: [String: ProjectGitDates] = [:]
     private var projectBuildsTask: Task<Void, Never>?
     private var isReadingGitDates = false
+    private var projectWatcher: ProjectWatcher?
+    private var projectsChanged = false
+    private var gitChanged = false
+    private var isDeclaringSchemes = false
+    /// Dossier du projet de ServeIPA, connu après la première recherche de mise à jour.
+    var ownProjectFolder: URL?
     private var isRunningGitAction = false
     private var lastGitRead = Date.distantPast
     private var gitDatesReleases: Set<String> = []
@@ -441,7 +449,13 @@ final class IPAStore {
             await projectBuildsTask.value
             return
         }
-        let task = Task { await computeNewerProjectBuilds() }
+        let task = Task {
+            // Un changement signalé pendant le calcul en demande un nouveau.
+            repeat {
+                projectsChanged = false
+                await computeNewerProjectBuilds()
+            } while projectsChanged
+        }
         projectBuildsTask = task
         await task.value
         projectBuildsTask = nil
@@ -484,8 +498,11 @@ final class IPAStore {
     private func updateProjectGitDates(_ projects: [String: URL]) {
         let releases = Set(projects.keys)
         guard !isReadingGitDates,
-              releases != gitDatesReleases || Date().timeIntervalSince(lastGitRead) >= 30 else { return }
+              releases != gitDatesReleases || gitChanged
+                || Date().timeIntervalSince(lastGitRead) >= (projectWatcher == nil ? 30 : 300) else { return }
         isReadingGitDates = true
+        // Un changement survenant pendant la lecture en demandera une autre.
+        gitChanged = false
         Task {
             let dates = await Task.detached {
                 var byProject: [URL: ProjectGitDates] = [:]
@@ -1230,15 +1247,83 @@ final class IPAStore {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
+            watchProjects()
             if !isScanning {
                 await refresh()
             }
-            // La recherche d'une mise à jour lit toutes les sources : pas à chaque tour.
-            if Date().timeIntervalSince(lastUpdateCheck) >= 10 {
+            // La recherche d'une mise à jour lit toutes les sources : pas à chaque tour, et rarement quand la
+            // surveillance des fichiers la déclenche déjà.
+            if Date().timeIntervalSince(lastUpdateCheck) >= (projectWatcher == nil ? 10 : 60) {
                 lastUpdateCheck = Date()
                 await checkForServerUpdate()
             }
             await runNightlyBuildIfDue()
+        }
+    }
+
+    /// Ajoute au projet du client les schémas des apps iOS servies qu'il ne déclare pas encore : le fichier modifié
+    /// fait ensuite proposer une nouvelle version du client. Rien pendant une compilation ou un prompt sur ServeIPA.
+    private func declareClientSchemes() async {
+        guard !isDeclaringSchemes, !isBusy, let folderURL, let devRoot = effectiveProjectsFolder else { return }
+        isDeclaringSchemes = true
+        defer { isDeclaringSchemes = false }
+        // Dernier build de chaque app iOS.
+        let latest = Dictionary(grouping: builds.filter { $0.platform == .iOS }, by: \.bundleIdentifier)
+            .values.compactMap { group in
+                group.max { ($0.folderDate ?? $0.folderName) < ($1.folderDate ?? $1.folderName) }
+            }
+        let schemes = ClientSchemes.launchable(latest.flatMap(\.urlSchemes))
+        guard !schemes.isEmpty else { return }
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        let added = await Task.detached { () -> [String] in
+            guard let project = ProjectLocator.find(bundleIdentifier: bundleID, appName: "ServeIPA",
+                                                    devRoot: devRoot, ipaRoot: folderURL) else { return [] }
+            let file = project.deletingLastPathComponent().appending(path: ClientSchemes.plistPath)
+            guard let text = try? String(contentsOf: file, encoding: .utf8),
+                  let update = ClientSchemes.adding(schemes, to: text) else { return [] }
+            // Relevé à l'instant : au lancement, la liste des prompts n'est pas encore connue.
+            guard !PromptActivity.blocksCompilation(
+                PromptActivity.projects(in: PromptActivity.commands()),
+                names: ["ServeIPA", "ServeIPAClient"], bundleIdentifier: bundleID) else { return [] }
+            do { try update.text.write(to: file, atomically: true, encoding: .utf8) } catch { return [] }
+            return update.added
+        }.value
+        if !added.isEmpty {
+            Logger(subsystem: bundleID, category: "ClientSchemes")
+                .notice("Schémas ajoutés au client : \(added.joined(separator: ", "), privacy: .public)")
+        }
+    }
+
+    /// Surveille le dossier des projets, et recommence quand il change dans les réglages.
+    private func watchProjects() {
+        guard let root = effectiveProjectsFolder, let folderURL else {
+            projectWatcher?.stop()
+            projectWatcher = nil
+            SourceFingerprint.isWatched = false
+            return
+        }
+        guard projectWatcher?.root != root else { return }
+        projectWatcher?.stop()
+        projectWatcher = ProjectWatcher(root: root, exports: folderURL) { [weak self] changes in
+            Task { @MainActor [weak self] in await self?.projectsDidChange(changes) }
+        }
+        SourceFingerprint.invalidate(containing: nil)
+        SourceFingerprint.isWatched = projectWatcher != nil
+    }
+
+    private func projectsDidChange(_ changes: ProjectChanges) async {
+        if changes.everything {
+            SourceFingerprint.invalidate(containing: nil)
+        } else if !changes.sources.isEmpty {
+            SourceFingerprint.invalidate(containing: changes.sources)
+        }
+        if changes.git || changes.everything { gitChanged = true }
+        projectsChanged = true
+        await updateNewerProjectBuilds()
+        // La mise à jour de ServeIPA n'est recherchée que si son propre projet est touché.
+        let own = ownProjectFolder.map { $0.resolvingSymlinksInPath().path + "/" }
+        if changes.everything || changes.sources.contains(where: { path in own.map(path.hasPrefix) ?? true }) {
+            await checkForServerUpdate()
         }
     }
 

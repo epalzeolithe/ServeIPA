@@ -182,6 +182,7 @@ extension IPAStore {
             return (project, ProjectBuildNumber.read(project: project) ?? 0, ProjectBuildNumber.recorded(in: folder),
                     SelfUpdater.sourcesChanged(in: folder))
         }.value
+        ownProjectFolder = project.deletingLastPathComponent()
         let number = { (build: IPABuild) in Int(build.build) ?? 0 }
         // Release déjà exportée, plus récente que l'app en cours et au moins au niveau du projet.
         let release = changed ? nil : builds
