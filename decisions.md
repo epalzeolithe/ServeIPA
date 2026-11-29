@@ -172,3 +172,10 @@
 
 - ServeIPA ajoute à `Configuration/Client-Info.plist` les schémas (`LSApplicationQueriesSchemes`) du dernier build de chaque app iOS servie. Ajout seulement, schémas système et de connexion écartés, 50 au plus, aucune écriture pendant une compilation ou un prompt sur ServeIPA.
 - L'écriture modifie les sources : le numéro de build avance et une mise à jour est proposée, par le mécanisme existant. Une app sans schéma d'URL reste indétectable.
+
+## 2026-11-29 — Fluidité du client Mac
+
+- Prompt en cours : clignotement par paliers au lieu de `symbolEffect(.pulse)`, qui redessinait la fenêtre en continu (27 % de CPU dans un essai isolé, contre 0,3 %). iOS inchangé.
+- Boutons de ligne : `GlassEffectContainer` sur Mac ; le verre interactif y est remplacé par un gonflement au clic.
+- Fenêtre de 520 points de large au moins, ce qui permet des lignes à deux dispositions au lieu de trois imbriquées.
+- Regroupement des apps, noms normalisés, dates et tailles mémorisés.

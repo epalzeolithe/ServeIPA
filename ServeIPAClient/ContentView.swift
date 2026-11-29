@@ -185,7 +185,9 @@ struct ContentView: View {
         }
     }
 
-    private var groups: [AppGroup] { AppGroup.grouping(filteredApps) }
+    private var groups: [AppGroup] {
+        searchText.isEmpty ? store.appGroups : AppGroup.grouping(filteredApps)
+    }
 
     @State private var expandedGroups: Set<String> = []
 
@@ -252,6 +254,7 @@ struct ContentView: View {
                       install: { requestInstall(app) },
                       download: { store.download(app) },
                       open: { openWithFeedback(app) },
+                      reveal: { store.revealInFinder(app) },
                       rebuild: { Task { await store.rebuild(app) } },
                       rebuildDisabled: !store.isConnected || store.isCompilationBlocked(app),
                       commit: { push in
@@ -270,6 +273,46 @@ struct ContentView: View {
             .swipeActions(edge: .trailing) {
                 Button("Supprimer", systemImage: "trash", role: .destructive) { appToDelete = app }
             }
+    }
+
+    private var appsSection: some View {
+        let groups = groups
+        return Section {
+            ForEach(groups) { group in
+                if group.older.isEmpty {
+                    row(for: group.latest, isLatest: true)
+                } else {
+                    DisclosureGroup(isExpanded: expansionBinding(for: group.id)) {
+                        ForEach(group.older) { app in row(for: app, isLatest: false) }
+                    } label: {
+                        row(for: group.latest, isLatest: true, olderCount: group.older.count)
+                    }
+                }
+            }
+            if groups.isEmpty && store.isConnected {
+                ContentUnavailableView(searchText.isEmpty ? (Platform.isMac ? "Aucune app macOS" : "Aucun IPA disponible") : "Aucun résultat",
+                                       systemImage: "shippingbox",
+                                       description: Text(Platform.isMac
+                                           ? "Aucune app macOS n’est exportée sur le serveur. Recompilez-en une depuis ServeIPA, ou mettez-le à jour."
+                                           : "Ajoutez des IPA dans les sous-dossiers du dossier choisi sur le Mac."))
+            }
+        } header: {
+            Text("Applications · \(groups.count)")
+        } footer: {
+            #if !os(macOS)
+            // Comme sur Mac : client à gauche, serveur à droite, chacun sur une ligne
+            // (le texte rétrécit sur les écrans étroits).
+            HStack(spacing: 8) {
+                Text("Client \(AppBuildInfo.current.summary)")
+                Spacer(minLength: 0)
+                buildMismatchIcon
+                Text(store.serverInfo.map { "Serveur \($0.summary)" } ?? "Serveur non connecté")
+            }
+            .font(.caption2.monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            #endif
+        }
     }
 
     var body: some View {
@@ -399,42 +442,7 @@ struct ContentView: View {
                     }
                 }
                 #endif
-                Section {
-                    ForEach(groups) { group in
-                        if group.older.isEmpty {
-                            row(for: group.latest, isLatest: true)
-                        } else {
-                            DisclosureGroup(isExpanded: expansionBinding(for: group.id)) {
-                                ForEach(group.older) { app in row(for: app, isLatest: false) }
-                            } label: {
-                                row(for: group.latest, isLatest: true, olderCount: group.older.count)
-                            }
-                        }
-                    }
-                    if groups.isEmpty && store.isConnected {
-                        ContentUnavailableView(searchText.isEmpty ? (Platform.isMac ? "Aucune app macOS" : "Aucun IPA disponible") : "Aucun résultat",
-                                               systemImage: "shippingbox",
-                                               description: Text(Platform.isMac
-                                                   ? "Aucune app macOS n’est exportée sur le serveur. Recompilez-en une depuis ServeIPA, ou mettez-le à jour."
-                                                   : "Ajoutez des IPA dans les sous-dossiers du dossier choisi sur le Mac."))
-                    }
-                } header: {
-                    Text("Applications · \(groups.count)")
-                } footer: {
-                    #if !os(macOS)
-                    // Comme sur Mac : client à gauche, serveur à droite, chacun sur une ligne
-                    // (le texte rétrécit sur les écrans étroits).
-                    HStack(spacing: 8) {
-                        Text("Client \(AppBuildInfo.current.summary)")
-                        Spacer(minLength: 0)
-                        buildMismatchIcon
-                        Text(store.serverInfo.map { "Serveur \($0.summary)" } ?? "Serveur non connecté")
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    #endif
-                }
+                appsSection
             }
             .navigationTitle("ServeIPA Client")
             #if os(iOS)
@@ -623,6 +631,8 @@ private struct AppRow: View {
     let install: () -> Void
     let download: () -> Void
     let open: () -> Void
+    /// Mac : montre l'app installée dans le Finder.
+    let reveal: () -> Void
     let rebuild: () -> Void
     let rebuildDisabled: Bool
     /// Stage et commit du projet, avec push si vrai.
@@ -672,72 +682,21 @@ private struct AppRow: View {
                 // Une seule ligne si tout tient (Mac, iPhone en paysage) ; sinon les badges passent sur leur
                 // propre ligne ; en dernier recours (iPhone en portrait), le nom occupe seul toute la largeur
                 // (sur deux lignes au besoin) et la version passe dessous avec les badges.
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        nameItem
-                        versionItems
-                        badgeItems
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) { nameItem; versionItems }
-                        if hasBadges {
-                            HStack(spacing: 6) { badgeItems }
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        if isLatest {
-                            Text(app.name)
-                                .font(.headline)
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.85)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems; badgeItems }
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems }
-                                if hasBadges {
-                                    HStack(spacing: 6) { badgeItems }
-                                }
-                            }
-                        }
-                    }
-                }
+                titleLines
                 detailsText
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(Platform.isMac ? 1 : 2)
             }
             Spacer(minLength: 0)
-            if showsAllButtons {
-                Button("Compiler sur le Mac serveur", systemImage: "hammer.fill", action: rebuild)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(GlassActionStyle.compile)
-                    .disabled(rebuildDisabled)
-                    .help(rebuildDisabled && (isRunningPrompt || isUpdateBlocked)
-                          ? "Prompt rClaude en cours : compilation indisponible" : "Compiler sur le Mac serveur")
+            #if os(macOS)
+            // Un seul rendu de verre pour les boutons de la ligne ; espacement nul : les capsules ne fusionnent pas.
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 10) { actionButtons }
             }
-            Button(Platform.isMac ? "Installer dans Applications" : "Installer",
-                   systemImage: "arrow.down.to.line", action: install)
-                .labelStyle(.iconOnly)
-                .buttonStyle(GlassActionStyle.install)
-                .disabled((Platform.isMac && downloadDisabled) || isUpdateBlocked || isWaitingForServer)
-                .help(isUpdateBlocked ? ClientStore.selfUpdateBlockedMessage
-                      : isWaitingForServer ? ClientStore.serverUpdatingMessage
-                      : Platform.isMac ? "Télécharger et installer dans Applications" : "Installer")
-            if showsAllButtons {
-                // Mac : grisé si l'app n'est pas installée. iPad : affiché seulement si son schéma de lancement est
-                // détecté (déclaré dans ce client et pris en charge par une app). Absent des builds précédents.
-                Button("Lancer l’app", systemImage: "play.fill", action: open)
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(GlassActionStyle.launch)
-                    .disabled(!isPresent)
-                    // Masqué sans libérer sa place, pour garder les boutons alignés d'une ligne à l'autre. Une simple
-                    // opacité nulle ne suffit pas toujours à effacer un effet de verre.
-                    .modifier(HiddenKeepingSpace(isHidden: !showsLaunch))
-                    .help(!Platform.isMac ? "Lancer l’app"
-                          : isPresent ? "Lancer l’app installée dans Applications" : "App non installée dans Applications")
-            }
+            #else
+            actionButtons
+            #endif
             Menu {
                 // En tête du menu : le nom de l’app (plus parlant que son identifiant de bundle).
                 Section(app.name) {
@@ -749,6 +708,7 @@ private struct AppRow: View {
                     // Sur iOS, l'ouverture par schéma d'URL n'est pas proposée ; sur Mac, ouvre l'app installée.
                     if Platform.isMac && isPresent {
                         Button("Ouvrir l’app", systemImage: "arrow.up.forward.app", action: open)
+                        Button("Afficher dans le Finder", systemImage: "folder", action: reveal)
                     }
                 }
                 // Dans le menu seulement quand le bouton Compiler n’est pas déjà affiché sur la ligne (iPhone).
@@ -781,6 +741,90 @@ private struct AppRow: View {
         )
     }
 
+    /// Compiler, Installer et Lancer.
+    @ViewBuilder
+    private var actionButtons: some View {
+        if showsAllButtons {
+            Button("Compiler sur le Mac serveur", systemImage: "hammer.fill", action: rebuild)
+                .labelStyle(.iconOnly)
+                .buttonStyle(GlassActionStyle.compile)
+                .disabled(rebuildDisabled)
+                .help(rebuildDisabled && (isRunningPrompt || isUpdateBlocked)
+                      ? "Prompt rClaude en cours : compilation indisponible" : "Compiler sur le Mac serveur")
+        }
+        Button(Platform.isMac ? "Installer dans Applications" : "Installer",
+               systemImage: "arrow.down.to.line", action: install)
+            .labelStyle(.iconOnly)
+            .buttonStyle(GlassActionStyle.install)
+            .disabled((Platform.isMac && downloadDisabled) || isUpdateBlocked || isWaitingForServer)
+            .help(isUpdateBlocked ? ClientStore.selfUpdateBlockedMessage
+                  : isWaitingForServer ? ClientStore.serverUpdatingMessage
+                  : Platform.isMac ? "Télécharger et installer dans Applications" : "Installer")
+        if showsAllButtons {
+            // Mac : grisé si l'app n'est pas installée. iPad : affiché seulement si son schéma de lancement est
+            // détecté (déclaré dans ce client et pris en charge par une app). Absent des builds précédents.
+            Button("Lancer l’app", systemImage: "play.fill", action: open)
+                .labelStyle(.iconOnly)
+                .buttonStyle(GlassActionStyle.launch)
+                .disabled(!isPresent)
+                // Masqué sans libérer sa place, pour garder les boutons alignés d'une ligne à l'autre. Une simple
+                // opacité nulle ne suffit pas toujours à effacer un effet de verre.
+                .modifier(HiddenKeepingSpace(isHidden: !showsLaunch))
+                .help(!Platform.isMac ? "Lancer l’app"
+                      : isPresent ? "Lancer l’app installée dans Applications" : "App non installée dans Applications")
+        }
+    }
+
+    /// Nom, numéros et badges. Mac : deux dispositions suffisent, la fenêtre ayant une largeur minimale.
+    @ViewBuilder
+    private var titleLines: some View {
+        #if os(macOS)
+        ViewThatFits(in: .horizontal) {
+            singleLine
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) { nameItem }
+                HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems; badgeItems }
+            }
+        }
+        #else
+        ViewThatFits(in: .horizontal) {
+            singleLine
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) { nameItem; versionItems }
+                if hasBadges {
+                    HStack(spacing: 6) { badgeItems }
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                if isLatest {
+                    Text(app.name)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems; badgeItems }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems }
+                        if hasBadges {
+                            HStack(spacing: 6) { badgeItems }
+                        }
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
+    private var singleLine: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            nameItem
+            versionItems
+            badgeItems
+        }
+    }
+
     private var hasBadges: Bool { showsNewBadge }
 
     /// Version installée, connue pour la ligne principale seulement (sur iOS, d'après les installations faites d'ici).
@@ -796,10 +840,7 @@ private struct AppRow: View {
     @ViewBuilder
     private var promptIndicator: some View {
         if isRunningPrompt {
-            Image(systemName: "sparkles")
-                .font(.subheadline)
-                .foregroundStyle(.orange)
-                .symbolEffect(.pulse)
+            PulsingSparkles()
                 .help("rClaude exécute un prompt sur ce projet")
                 .accessibilityLabel("rClaude exécute un prompt sur ce projet")
         }
@@ -810,10 +851,14 @@ private struct AppRow: View {
     /// La roue d'activité puis l'indicateur de prompt les suivent sur la même ligne, quelle que soit la largeur.
     private var versionItems: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
+            #if os(macOS)
+            HStack(alignment: .firstTextBaseline, spacing: 10) { versionNumbers }
+            #else
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) { versionNumbers }
                 VStack(alignment: .leading, spacing: 2) { versionNumbers }
             }
+            #endif
             if isWorking {
                 ActivityBadge()
                     .help("Compilation ou téléchargement en cours")
@@ -887,8 +932,10 @@ private struct AppRow: View {
     /// le dernier commit et le dernier push du projet, et le nom du dossier s’il diffère du nom de l’app.
     private var detailsText: Text {
         var head: [String] = []
-        if let date = app.date { head.append(Self.shortDate(date)) }
-        head.append(ByteCountFormatter.string(fromByteCount: app.size, countStyle: .file))
+        if let date = app.date { head.append(DisplayText.cached("date \(date)") { Self.shortDate(date) }) }
+        head.append(DisplayText.cached("size \(app.size)") {
+            ByteCountFormatter.string(fromByteCount: app.size, countStyle: .file)
+        })
         var text = Text("\(Image(systemName: "server.rack")) (\(app.build)) \(head.joined(separator: " · "))")
         if isLatest {
             if let commit = app.lastCommit {
@@ -913,7 +960,7 @@ private struct AppRow: View {
     /// « commit (53) 22 nov 14:48 » : le numéro de build précède la date, quand il est connu. Une petite horloge
     /// orange le suit s'il est en retard sur le plus récent.
     private func gitEvent(_ name: String, _ build: Int?, _ seconds: Double) -> Text {
-        let date = Self.shortDate(Date(timeIntervalSince1970: seconds))
+        let date = DisplayText.cached("time \(seconds)") { Self.shortDate(Date(timeIntervalSince1970: seconds)) }
         guard let build else { return Text("\(name) \(date)") }
         guard build < mostRecentBuild else { return Text("\(name) (\(String(build))) \(date)") }
         let mark = Text(Image(systemName: "clock.badge.exclamationmark")).foregroundStyle(.orange)
@@ -935,6 +982,25 @@ private struct AppRow: View {
 
     private static func shortDate(_ date: Date) -> String {
         AppDate.short(date)
+    }
+}
+
+/// Textes de ligne coûteux à formater (dates, tailles), gardés d'un rendu à l'autre. Oubliés à chaque changement
+/// d'heure : l'affichage d'une date dépend de l'année en cours et du fuseau.
+private enum DisplayText {
+    private static var texts: [String: String] = [:]
+    private static var hour = 0
+
+    static func cached(_ key: String, _ make: () -> String) -> String {
+        let now = Int(Date().timeIntervalSince1970 / 3600)
+        if now != hour || texts.count >= 2000 {
+            texts.removeAll()
+            hour = now
+        }
+        if let text = texts[key] { return text }
+        let text = make()
+        texts[key] = text
+        return text
     }
 }
 
@@ -963,8 +1029,11 @@ private struct GlassActionStyle: ButtonStyle {
                 .frame(width: Platform.isMac ? 34 : 42, height: Platform.isMac ? 22 : 30)
                 .contentShape(.capsule)
                 .modifier(GlassCapsule(tint: isEnabled ? tint.opacity(0.8) : nil))
-                .scaleEffect(configuration.isPressed ? 0.92 : 1)
-                .animation(.snappy(duration: 0.15), value: configuration.isPressed)
+                // Mac : le verre interactif ne réagit pas au clic ; le bouton gonfle, s'éclaire et rebondit.
+                .brightness(Platform.isMac && configuration.isPressed ? 0.15 : 0)
+                .scaleEffect(configuration.isPressed ? (Platform.isMac ? 1.15 : 0.92) : 1)
+                .animation(Platform.isMac ? .spring(duration: 0.3, bounce: 0.5) : .snappy(duration: 0.15),
+                           value: configuration.isPressed)
         }
     }
 }
@@ -975,7 +1044,8 @@ private struct GlassCapsule: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
-            content.glassEffect(tint.map { .regular.tint($0).interactive() } ?? .regular, in: .capsule)
+            content.glassEffect(tint.map { Platform.isMac ? .regular.tint($0) : .regular.tint($0).interactive() }
+                                ?? .regular, in: .capsule)
         } else {
             content.background {
                 Capsule().fill(.ultraThinMaterial)
@@ -995,6 +1065,27 @@ private struct ActivityBadge: View {
             .hidden()
             .frame(width: 16)
             .overlay { ProgressView().controlSize(.mini) }
+    }
+}
+
+/// Étoiles orange qui signalent un prompt en cours.
+private struct PulsingSparkles: View {
+    private var symbol: some View {
+        Image(systemName: "sparkles")
+            .font(.subheadline)
+            .foregroundStyle(.orange)
+    }
+
+    var body: some View {
+        #if os(macOS)
+        // `symbolEffect(.pulse)` redessine la fenêtre en continu sur Mac (plus d'un quart d'un cœur) : un
+        // clignotement par paliers ne coûte presque rien.
+        TimelineView(.periodic(from: .now, by: 0.8)) { context in
+            symbol.opacity(Int(context.date.timeIntervalSinceReferenceDate / 0.8).isMultiple(of: 2) ? 1 : 0.35)
+        }
+        #else
+        symbol.symbolEffect(.pulse)
+        #endif
     }
 }
 
@@ -1038,7 +1129,7 @@ private struct ConnectionShield: View {
             row("Adresse", store.address)
             if let host = store.serverHostName { row("Mac", host) }
             row("Serveur", store.serverInfo?.summary ?? "Version non communiquée")
-            row("Apps", "\(AppGroup.grouping(store.apps).count)")
+            row("Apps", "\(store.appGroups.count)")
             if let date = store.lastContact {
                 row("Actualisé", date.formatted(date: .omitted, time: .standard))
             }
@@ -1119,6 +1210,8 @@ private struct BuildLogSheet: View {
     let store: ClientStore
     let job: RebuildJob
     @State private var text = ""
+    /// Dernières lignes affichées, découpées une fois à la réception.
+    @State private var tail = ""
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
@@ -1133,8 +1226,7 @@ private struct BuildLogSheet: View {
                 } else {
                     ScrollView {
                         // Seules les dernières lignes sont affichées ; le partage transmet tout le texte reçu.
-                        Text(text.split(separator: "\n", omittingEmptySubsequences: false).suffix(400)
-                            .joined(separator: "\n"))
+                        Text(tail)
                             .font(.caption2.monospaced())
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1167,7 +1259,12 @@ private struct BuildLogSheet: View {
 
     private func load() async {
         do {
-            text = try await store.buildLog(job.id)
+            let received = try await store.buildLog(job.id)
+            if received != text {
+                text = received
+                tail = received.split(separator: "\n", omittingEmptySubsequences: false).suffix(400)
+                    .joined(separator: "\n")
+            }
             error = nil
         } catch ClientError.http(404) {
             error = "Aucun journal pour ce travail sur le Mac."

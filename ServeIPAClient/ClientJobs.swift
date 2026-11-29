@@ -48,20 +48,30 @@ extension ClientStore {
         visibleJobs.contains { ownedJobIDs.contains($0.id) && !$0.isFinished }
     }
 
+    private static var normalizedNames: [String: String] = [:]
+
+    /// Nom réduit à ses lettres et chiffres, en minuscules ; mémorisé, car demandé à chaque rendu de chaque ligne.
+    private static func normalized(_ text: String) -> String {
+        if let known = normalizedNames[text] { return known }
+        let result = text.lowercased().filter { $0.isLetter || $0.isNumber }
+        // Les étapes de compilation passent aussi par ici : la mémoire reste bornée.
+        if normalizedNames.count >= 500 { normalizedNames.removeAll() }
+        normalizedNames[text] = result
+        return result
+    }
+
     /// Vrai si rClaude exécute un prompt sur un projet portant le nom de cette app (casse, espaces et
     /// ponctuation ignorés).
     func isRunningPrompt(_ app: RemoteApp) -> Bool {
-        let normalize = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let identifier = app.bundleIdentifier.split(separator: ".").last.map(String.init) ?? ""
-        let names = Set([app.name, app.displayName, identifier].map(normalize)).subtracting([""])
-        return activePromptProjects.contains { names.contains(normalize($0)) }
+        let names = Set([app.name, app.displayName, identifier].map(Self.normalized)).subtracting([""])
+        return activePromptProjects.contains { names.contains(Self.normalized($0)) }
     }
 
     /// Vrai si rClaude exécute un prompt sur le projet de ServeIPA : ni le client ni le serveur ne se mettent
     /// alors à jour.
     var isSelfUpdateBlocked: Bool {
-        let normalize = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
-        return activePromptProjects.contains { ["serveipa", "serveipaclient"].contains(normalize($0)) }
+        return activePromptProjects.contains { ["serveipa", "serveipaclient"].contains(Self.normalized($0)) }
     }
 
     static let selfUpdateBlockedMessage =
@@ -82,11 +92,10 @@ extension ClientStore {
 
     /// Même règle pour un projet à ajouter, reconnu par son nom, son scheme ou son identifiant.
     func isCompilationBlocked(_ project: RemoteProject) -> Bool {
-        let normalize = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let identifier = project.bundleIdentifier?.split(separator: ".").last.map(String.init)
-        let names = Set([project.name, project.scheme, identifier].compactMap { $0 }.map(normalize)).subtracting([""])
+        let names = Set([project.name, project.scheme, identifier].compactMap { $0 }.map(Self.normalized)).subtracting([""])
         if isSelfUpdateBlocked, !names.isDisjoint(with: ["serveipa", "serveipaclient"]) { return true }
-        return activePromptProjects.contains { names.contains(normalize($0)) }
+        return activePromptProjects.contains { names.contains(Self.normalized($0)) }
     }
 
     static func compilationBlockedMessage(_ name: String) -> String {
@@ -96,17 +105,16 @@ extension ClientStore {
     /// Vrai si le Mac compile cette app ou l'a en file. La baguette magique nomme l'app dans son étape
     /// (« 1/3 · App · … »).
     func isCompiling(_ app: RemoteApp) -> Bool {
-        let normalize = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let identifier = app.bundleIdentifier.split(separator: ".").last.map(String.init) ?? ""
-        let names = Set([app.name, app.displayName, identifier].map(normalize)).subtracting([""])
+        let names = Set([app.name, app.displayName, identifier].map(Self.normalized)).subtracting([""])
         let platform = app.isMac ? "macOS" : "iOS"
         return ([rebuildJob].compactMap { $0 } + queuedJobs).contains { job in
             guard !job.isFinished else { return false }
             if job.isMaintenance {
                 let parts = job.step.components(separatedBy: " · ")
-                return parts.count > 1 && names.contains(normalize(parts[1]))
+                return parts.count > 1 && names.contains(Self.normalized(parts[1]))
             }
-            return job.platform == platform && names.contains(normalize(job.app))
+            return job.platform == platform && names.contains(Self.normalized(job.app))
         }
     }
 
@@ -148,7 +156,7 @@ extension ClientStore {
     /// Dernier build de ce client sur le serveur, quand sa release ou son projet est plus avancé que la version en
     /// cours d'exécution : c'est ce que montre déjà sa ligne dans la liste.
     var clientUpdate: RemoteApp? {
-        guard let latest = AppGroup.grouping(apps).first(where: { $0.id == Bundle.main.bundleIdentifier })?.latest
+        guard let latest = appGroups.first(where: { $0.id == Bundle.main.bundleIdentifier })?.latest
         else { return nil }
         let running = InstallRecord(appID: "", version: AppBuildInfo.current.version, build: AppBuildInfo.current.build,
                                     date: Date(), builtAt: Self.runningBuiltAt)
@@ -160,7 +168,7 @@ extension ClientStore {
     /// commun au serveur et au client) ; à défaut, le motif calculé par le serveur.
     var serverUpdateMessage: String? {
         guard let server = serverInfo?.build else { return serverUpdateDetail }
-        let available = AppGroup.grouping(apps).map(\.latest).filter(isOwnApp)
+        let available = latestApps.filter(isOwnApp)
             .flatMap { [Int($0.build), $0.projectBuild] }.compactMap { $0 }.max()
         if let available, Self.isNewer(available, than: server) {
             return "Build \(available) disponible, serveur au build \(server)."

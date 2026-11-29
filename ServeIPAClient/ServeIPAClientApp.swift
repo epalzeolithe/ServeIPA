@@ -17,6 +17,8 @@ struct ServeIPAClientApp: App {
         WindowGroup("ServeIPA Client") {
             ContentView()
                 #if os(macOS)
+                // Largeur sous laquelle les numéros d'une ligne ne tiendraient plus.
+                .frame(minWidth: 520)
                 // Un lien serveipa:// va à la fenêtre déjà ouverte, au lieu d'en ouvrir une seconde.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 #endif

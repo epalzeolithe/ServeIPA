@@ -33,7 +33,13 @@ final class ClientStore {
     var autoOpen = UserDefaults.standard.bool(forKey: "autoOpen") {
         didSet { UserDefaults.standard.set(autoOpen, forKey: "autoOpen") }
     }
-    var apps: [RemoteApp] = []
+    var apps: [RemoteApp] = [] {
+        didSet { if apps != oldValue { appGroups = AppGroup.grouping(apps) } }
+    }
+    /// `apps` regroupées par app, recalculées seulement quand la liste change.
+    private(set) var appGroups: [AppGroup] = []
+    /// Dernier build de chaque app.
+    var latestApps: [RemoteApp] { appGroups.map(\.latest) }
     /// Version et build du serveur Mac (nil si le serveur ne les publie pas encore).
     var serverInfo: AppBuildInfo?
     /// Dernière installation lancée depuis ce client, par identifiant de bundle.
@@ -278,12 +284,12 @@ final class ClientStore {
 
     /// Dernier build de chaque app installée dont la version installée est plus ancienne que celle du serveur.
     var outdatedInstalledApps: [RemoteApp] {
-        AppGroup.grouping(apps).map(\.latest).filter {
+        latestApps.filter {
             installBlockedMessage($0) == nil && installedApp($0)?.record.isOlder(than: $0) == true
         }
     }
 
-    struct InstalledApp: Sendable {
+    nonisolated struct InstalledApp: Sendable, Equatable {
         let url: URL
         let version: String
         let build: String
@@ -332,7 +338,9 @@ final class ClientStore {
     /// Version réellement installée sur ce Mac.
     func installedApp(_ app: RemoteApp) -> (url: URL, record: InstallRecord)? {
         guard let installed = installedApps[app.bundleIdentifier] else { return nil }
-        return (installed.url, InstallRecord(appID: "", version: installed.version, build: installed.build, date: Date(),
+        return (installed.url, InstallRecord(appID: "", version: installed.version, build: installed.build,
+                                              // Date stable : deux lectures donnent le même enregistrement.
+                                              date: installed.builtAt ?? .distantPast,
                                               builtAt: installed.builtAt))
     }
     #endif
@@ -552,7 +560,7 @@ final class ClientStore {
     func latestApp(named name: String) -> RemoteApp? {
         let normalize = { (text: String) in text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let key = normalize(name)
-        let latest = AppGroup.grouping(apps).map(\.latest)
+        let latest = latestApps
         if let exact = latest.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(name) == .orderedSame }) { return exact }
         let fields: [(RemoteApp) -> String] = [
             \.name, \.displayName,
@@ -628,7 +636,7 @@ final class ClientStore {
         progress("Attente du nouveau build…")
         for _ in 0..<30 {
             await refreshNow()
-            let latest = AppGroup.grouping(apps).first { $0.id == app.bundleIdentifier }?.latest
+            let latest = appGroups.first { $0.id == app.bundleIdentifier }?.latest
             if let latest, latest.id != app.id { return latest }
             do { try await Task.sleep(for: .seconds(2)) } catch { return nil }
         }
@@ -645,7 +653,7 @@ final class ClientStore {
     /// avancé sur le Mac et aucun prompt rClaude en cours sur ce projet.
     func compilesBeforeInstalling(_ app: RemoteApp) -> Bool {
         guard let projectBuild = app.projectBuild, let build = Int(app.build), projectBuild > build,
-              AppGroup.grouping(apps).first(where: { $0.id == app.bundleIdentifier })?.latest.id == app.id,
+              appGroups.first(where: { $0.id == app.bundleIdentifier })?.latest.id == app.id,
               !isCompilationBlocked(app) else { return false }
         #if os(macOS)
         // La mise à jour d'un ServeIPA ouvert ici est confiée au serveur, qui le compile lui-même au besoin.
@@ -798,6 +806,14 @@ final class ClientStore {
         if !(await Platform.open(url)) {
             errorMessage = "Cet appareil ne peut pas ouvrir cette app. Elle est peut-être encore en cours d’installation ou son schéma d’URL ne permet pas son ouverture."
         }
+        #endif
+    }
+
+    /// Mac : sélectionne l'app installée dans une fenêtre du Finder. Sans effet ailleurs.
+    func revealInFinder(_ app: RemoteApp) {
+        #if os(macOS)
+        guard let installed = installedApp(app) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([installed.url])
         #endif
     }
 

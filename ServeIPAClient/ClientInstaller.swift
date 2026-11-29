@@ -71,7 +71,7 @@ extension ClientStore {
     /// Apps installées dont le projet sur le serveur est plus avancé que la version installée.
     /// ServeIPA est exclu : sa propre mise à jour le compile au besoin.
     var compilableInstalledApps: [RemoteApp] {
-        AppGroup.grouping(apps).map(\.latest).filter { app in
+        latestApps.filter { app in
             guard !isServerApp(app), !isCompilationBlocked(app), let projectBuild = app.projectBuild,
                   let installed = installedApp(app), let build = Int(installed.record.build) else { return false }
             return projectBuild > build
@@ -197,7 +197,7 @@ extension ClientStore {
         var message: String?
         if !isConnectedServer {
             message = "ServeIPA est ouvert sur ce Mac mais n’est pas le serveur connecté : quittez-le avant de l’installer."
-        } else if AppGroup.grouping(apps).first(where: { $0.id == app.bundleIdentifier })?.latest.id != app.id {
+        } else if appGroups.first(where: { $0.id == app.bundleIdentifier })?.latest.id != app.id {
             message = "ServeIPA est le serveur en cours d’exécution : seul son dernier build peut être installé."
         } else if await updateServer() {
             downloadedFile = nil
@@ -279,7 +279,7 @@ extension ClientStore {
         // Le Mac signale la fin avant d'avoir réanalysé le dossier : on attend les nouvelles releases.
         for _ in 0..<30 where !succeeded.isEmpty {
             await refreshNow()
-            let latest = AppGroup.grouping(apps).map(\.latest)
+            let latest = latestApps
             succeeded.removeAll { old in latest.contains { $0.bundleIdentifier == old.bundleIdentifier && $0.id != old.id } }
             if !succeeded.isEmpty { do { try await Task.sleep(for: .seconds(2)) } catch { return } }
         }

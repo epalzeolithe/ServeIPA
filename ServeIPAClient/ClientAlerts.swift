@@ -85,7 +85,7 @@ extension ClientStore {
     func announceReleases() {
         guard !apps.isEmpty else { return }
         let known = UserDefaults.standard.dictionary(forKey: Self.knownReleasesKey) as? [String: String]
-        let changes = ReleaseWatch.compare(known: known, latest: AppGroup.grouping(apps).map(\.latest))
+        let changes = ReleaseWatch.compare(known: known, latest: latestApps)
         UserDefaults.standard.set(changes.known, forKey: Self.knownReleasesKey)
 
         // Les compilations demandées d'ici ont déjà leur notification.
@@ -132,7 +132,10 @@ extension ClientStore {
     /// Échecs apparus sur le Mac pour des travaux non demandés d'ici (compilation de nuit, autre appareil).
     func announceForeignFailures(_ finished: [RebuildJob]) {
         let seen = UserDefaults.standard.stringArray(forKey: Self.seenJobsKey)
-        UserDefaults.standard.set(Array((finished.map(\.id) + (seen ?? [])).prefix(100)), forKey: Self.seenJobsKey)
+        // Sans doublons, et écrit seulement quand la liste change (ce relevé a lieu toutes les 2 s).
+        var unique: Set<String> = []
+        let updated = Array((finished.map(\.id) + (seen ?? [])).filter { unique.insert($0).inserted }.prefix(100))
+        if updated != seen { UserDefaults.standard.set(updated, forKey: Self.seenJobsKey) }
         // Au premier relevé, l'historique existant n'est pas signalé.
         guard let seen else { return }
         for job in finished where job.state == "failed" && !seen.contains(job.id) && !ownedJobIDs.contains(job.id) {
