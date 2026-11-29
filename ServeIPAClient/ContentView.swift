@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var showsUpdateAll = false
     #endif
     @State private var showsServerMaintenance = false
+    @State private var showsPendingCommit = false
     @State private var showsAddProject = false
     @State private var logJob: RebuildJob?
     @State private var appToInstall: RemoteApp?
@@ -361,11 +362,47 @@ struct ContentView: View {
                         }
                     }
                 }
+                // Indépendant des bilans : présent tant qu'un commit reste à demander au Mac.
+                if !store.pendingCommits.isEmpty && store.isConnected {
+                    Section {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Commit et push à demander").font(.subheadline.weight(.semibold))
+                                Text(store.pendingCommits.formatted()).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button("Commiter et pousser…") { showsPendingCommit = true }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
                 if !store.visibleJobs.isEmpty {
                     Section("Compilations sur \(store.serverMacName)") {
                         ForEach(store.visibleJobs) { jobRow($0) }
                     }
                 }
+                #if os(iOS)
+                if !store.deviceUpdates.isEmpty {
+                    Section {
+                        ForEach(store.deviceUpdates) { app in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name).font(.subheadline.weight(.semibold))
+                                    Text("Build \(app.build)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Button("Installer") { requestInstall(app) }
+                                    .buttonStyle(.bordered)
+                                    .disabled(store.installBlockedMessage(app) != nil)
+                            }
+                        }
+                        Button("Masquer") { store.showsDeviceUpdates = false }
+                            .buttonStyle(.borderless)
+                    } header: {
+                        Text("À installer sur cet appareil")
+                    }
+                }
+                #endif
                 if let pending = store.pending {
                     Section {
                         HStack(spacing: 10) {
@@ -566,6 +603,11 @@ struct ContentView: View {
             } message: { request in
                 Text("Tous les fichiers modifiés ou nouveaux du projet « \(request.app.name) » seront ajoutés au commit sur le Mac serveur\(request.push ? ", puis poussés vers le dépôt distant" : ""). Si le Mac est occupé ou qu’un prompt rClaude tourne sur ce projet, la demande attend son tour et inclut les changements faits entre-temps.")
             }
+            .confirmationDialog("Commiter et pousser ?", isPresented: $showsPendingCommit, titleVisibility: .visible) {
+                Button("Commiter et pousser") { Task { await store.commitPendingMaintenance() } }
+            } message: {
+                Text("Sur le Mac serveur, tous les fichiers modifiés ou nouveaux de \(store.pendingCommits.formatted()) seront commités puis poussés.")
+            }
             .confirmationDialog("Supprimer cet IPA du serveur ?", isPresented: Binding(
                 get: { appToDelete != nil }, set: { if !$0 { appToDelete = nil } }
             ), titleVisibility: .visible, presenting: appToDelete) { app in
@@ -702,12 +744,12 @@ private struct AppRow: View {
             }
             Spacer(minLength: 0)
             #if os(macOS)
-            // Un seul rendu de verre pour les boutons de la ligne ; espacement nul : les capsules ne fusionnent pas.
+            // Un seul rendu de verre pour les boutons de la ligne ; espacement nul : ils ne fusionnent pas.
             GlassEffectContainer(spacing: 0) {
-                HStack(spacing: 10) { actionButtons }
+                HStack(spacing: 6) { actionButtons }
             }
             #else
-            actionButtons
+            HStack(spacing: 8) { actionButtons }
             #endif
             Menu {
                 // En tête du menu : le nom de l’app (plus parlant que son identifiant de bundle).
@@ -758,16 +800,15 @@ private struct AppRow: View {
     private var actionButtons: some View {
         if showsAllButtons {
             Button("Compiler sur le Mac serveur", systemImage: "hammer.fill", action: rebuild)
-                .labelStyle(.iconOnly)
-                .buttonStyle(GlassActionStyle.compile)
+                .modifier(RowActionButton(tint: .orange))
                 .disabled(rebuildDisabled)
                 .help(rebuildDisabled && (isRunningPrompt || isUpdateBlocked)
                       ? "Prompt rClaude en cours : compilation indisponible" : "Compiler sur le Mac serveur")
         }
         Button(Platform.isMac ? "Installer dans Applications" : "Installer",
-               systemImage: "arrow.down.to.line", action: install)
-            .labelStyle(.iconOnly)
-            .buttonStyle(GlassActionStyle.install)
+               systemImage: "arrow.down", action: install)
+            // Plein seulement quand il y a une version à installer.
+            .modifier(RowActionButton(tint: .blue, isProminent: showsNewBadge))
             .disabled((Platform.isMac && downloadDisabled) || isUpdateBlocked || isWaitingForServer)
             .help(isUpdateBlocked ? ClientStore.selfUpdateBlockedMessage
                   : isWaitingForServer ? ClientStore.serverUpdatingMessage
@@ -776,8 +817,7 @@ private struct AppRow: View {
             // Mac : grisé si l'app n'est pas installée. iPad : affiché seulement si son schéma de lancement est
             // détecté (déclaré dans ce client et pris en charge par une app). Absent des builds précédents.
             Button("Lancer l’app", systemImage: "play.fill", action: open)
-                .labelStyle(.iconOnly)
-                .buttonStyle(GlassActionStyle.launch)
+                .modifier(RowActionButton(tint: .green))
                 .disabled(!isPresent)
                 // Masqué sans libérer sa place, pour garder les boutons alignés d'une ligne à l'autre. Une simple
                 // opacité nulle ne suffit pas toujours à effacer un effet de verre.
@@ -1046,55 +1086,54 @@ private enum DisplayText {
     }
 }
 
-/// Boutons d'action d'une ligne en « Liquid Glass » : capsules de verre teinté de même taille, symbole blanc.
-/// Verre neutre si désactivé. Seule la teinte distingue les actions.
-private struct GlassActionStyle: ButtonStyle {
+/// Bouton d'action d'une ligne : rond, aux styles natifs du système. Verre neutre à symbole coloré ; verre teinté
+/// plein pour l'action à faire ; symbole estompé si désactivé. Avant iOS 26, les styles bordés les remplacent.
+private struct RowActionButton: ViewModifier {
     let tint: Color
+    var isProminent = false
+    @Environment(\.isEnabled) private var isEnabled
 
-    static let compile = Self(tint: .orange)
-    static let install = Self(tint: .blue)
-    static let launch = Self(tint: .green)
+    private var isFilled: Bool { isProminent && isEnabled }
 
-    func makeBody(configuration: Configuration) -> some View {
-        Face(tint: tint, configuration: configuration)
+    func body(content: Content) -> some View {
+        styled(content.labelStyle(RowActionLabelStyle(color: color)))
+            .buttonBorderShape(.circle)
+            .controlSize(Platform.isMac ? .large : .regular)
     }
 
-    private struct Face: View {
-        let tint: Color
-        let configuration: Configuration
-        @Environment(\.isEnabled) private var isEnabled
+    private var color: AnyShapeStyle {
+        if !isEnabled { return AnyShapeStyle(.tertiary) }
+        return isFilled ? AnyShapeStyle(.white) : AnyShapeStyle(tint)
+    }
 
-        var body: some View {
-            configuration.label
-                .font(.system(size: Platform.isMac ? 12 : 15, weight: .semibold))
-                .foregroundStyle(isEnabled ? AnyShapeStyle(.white) : AnyShapeStyle(.tertiary))
-                .frame(width: Platform.isMac ? 34 : 42, height: Platform.isMac ? 22 : 30)
-                .contentShape(.capsule)
-                .modifier(GlassCapsule(tint: isEnabled ? tint.opacity(0.8) : nil))
-                // Mac : le verre interactif ne réagit pas au clic ; le bouton gonfle, s'éclaire et rebondit.
-                .brightness(Platform.isMac && configuration.isPressed ? 0.15 : 0)
-                .scaleEffect(configuration.isPressed ? (Platform.isMac ? 1.15 : 0.92) : 1)
-                .animation(Platform.isMac ? .spring(duration: 0.3, bounce: 0.5) : .snappy(duration: 0.15),
-                           value: configuration.isPressed)
+    @ViewBuilder
+    private func styled(_ content: some View) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if isFilled {
+                content.buttonStyle(.glassProminent).tint(tint)
+            } else {
+                content.buttonStyle(.glass)
+            }
+        } else if isFilled {
+            content.buttonStyle(.borderedProminent).tint(tint)
+        } else {
+            // Dans une liste, un style explicite évite que toucher la ligne déclenche tous ses boutons.
+            content.buttonStyle(.bordered).tint(.secondary)
         }
     }
 }
 
-/// Fond de verre en capsule, teinté ou neutre. Avant iOS 26, un matériau translucide le remplace.
-private struct GlassCapsule: ViewModifier {
-    let tint: Color?
+/// Symbole seul dans un carré de taille fixe : les boutons restent ronds et identiques quel que soit le symbole.
+/// Le titre reste lu par VoiceOver.
+private struct RowActionLabelStyle: LabelStyle {
+    let color: AnyShapeStyle
 
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            content.glassEffect(tint.map { Platform.isMac ? .regular.tint($0) : .regular.tint($0).interactive() }
-                                ?? .regular, in: .capsule)
-        } else {
-            content.background {
-                Capsule().fill(.ultraThinMaterial)
-                Capsule().fill(tint ?? .clear)
-                Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1)
-            }
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.icon
+            .font(.system(size: Platform.isMac ? 12 : 15, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: Platform.isMac ? 14 : 20, height: Platform.isMac ? 14 : 20)
+            .accessibilityRepresentation { configuration.title }
     }
 }
 
@@ -1204,6 +1243,8 @@ private struct RebuildStatusRow: View {
     var body: some View {
         HStack(spacing: 12) {
             switch job.state {
+            case "succeeded" where job.hasRemaining:
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).font(.title3)
             case "succeeded":
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title3)
             case "failed":
@@ -1219,10 +1260,18 @@ private struct RebuildStatusRow: View {
                 Text(job.title(on: macName))
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
+                if let remaining = job.remainingText {
+                    // Affiché en entier : c'est ce qui reste à faire.
+                    Text(remaining)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(job.detail)
                     .font(.caption)
                     .foregroundStyle(job.state == "failed" ? Color.red : Color.secondary)
-                    .lineLimit(Platform.isMac ? 2 : 4)
+                    .lineLimit(job.isMaintenance && job.isFinished ? nil : Platform.isMac ? 2 : 4)
+                    .help(job.detail)
             }
             Spacer(minLength: 0)
             // Une demande en file n'a pas encore de journal.

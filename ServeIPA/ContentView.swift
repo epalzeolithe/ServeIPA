@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var showsCleanConfirmation = false
     @State private var platform: IPABuild.Platform = .macOS
     @State private var showsProjectScan = false
+    @State private var showsCommitConfirmation = false
     @State private var searchText = ""
 
     /// Builds de la plateforme choisie qui correspondent à la recherche (nom, identifiant, version, build).
@@ -26,7 +27,29 @@ struct ContentView: View {
     /// Compilation en cours, échec et résultat d'installation, en cartes au-dessus de la liste.
     private var messageCards: some View {
         VStack(spacing: 8) {
-            if let bundleID = store.rebuildingBundleID {
+            if let job = store.maintenanceCard {
+                StatusCard(state: job.state == "running" ? .working
+                               : job.state == "failed" ? .failure : .info,
+                           title: "Baguette magique",
+                           detail: ([job.step] + (job.remaining ?? []) + [job.error].compactMap { $0 })
+                               .joined(separator: "\n"),
+                           dismiss: job.state == "running" ? nil : { store.dismissMaintenance(job.id) })
+            }
+            // Indépendant des bilans : présent tant qu'un commit reste à demander.
+            if !store.pendingCommitNames.isEmpty {
+                StatusCard(state: .info, title: "Commit et push à demander",
+                           detail: store.pendingCommitNames.formatted(),
+                           actionTitle: "Commiter et pousser…",
+                           action: { showsCommitConfirmation = true })
+                    .confirmationDialog("Commiter et pousser ?", isPresented: $showsCommitConfirmation,
+                                        titleVisibility: .visible) {
+                        Button("Commiter et pousser") { store.startPendingCommits() }
+                    } message: {
+                        Text("Tous les fichiers modifiés ou nouveaux de \(store.pendingCommitNames.formatted()) seront commités puis poussés.")
+                    }
+            }
+            // Pendant une maintenance, sa carte montre déjà la compilation en cours.
+            if !store.isRunningMaintenance, let bundleID = store.rebuildingBundleID {
                 let build = store.builds.first { $0.bundleIdentifier == bundleID && $0.platform == platform }
                     ?? store.builds.first { $0.bundleIdentifier == bundleID }
                 StatusCard(state: .working,
@@ -48,10 +71,13 @@ struct ContentView: View {
         .animation(.smooth, value: store.rebuildingBundleID)
         .animation(.smooth, value: store.rebuildError)
         .animation(.smooth, value: store.installMessage)
+        .animation(.smooth, value: store.maintenanceCard?.id)
+        .animation(.smooth, value: store.pendingCommitNames)
     }
 
     private var hasMessages: Bool {
         store.rebuildingBundleID != nil || store.rebuildError != nil || store.installMessage != nil
+            || store.maintenanceCard != nil || !store.pendingCommitNames.isEmpty
     }
 
     var body: some View {
@@ -84,7 +110,7 @@ struct ContentView: View {
                 newerProjectBuilds: store.newerProjectBuilds,
                 activePromptProjects: store.activePromptProjects,
                 installRevision: store.installRevision,
-                rebuildingBundleID: store.rebuildingBundleID,
+                isRebuildDisabled: store.rebuildingBundleID != nil || store.isRunningMaintenance,
                 rebuildAction: { build in Task { await store.rebuild(build) } },
                 installAction: { build in Task { await store.installInApplications(build) } },
                 deleteAction: { buildToDelete = $0 },
@@ -105,7 +131,7 @@ struct ContentView: View {
                     Button("Ajouter une app depuis son projet Xcode…", systemImage: "plus") {
                         Task { await store.addApp(platform: .macOS) }
                     }
-                    .disabled(store.folderURL == nil || store.rebuildingBundleID != nil)
+                    .disabled(store.folderURL == nil || store.rebuildingBundleID != nil || store.isRunningMaintenance)
                 }
             }
             ToolbarItem {
@@ -126,6 +152,8 @@ struct ContentView: View {
                 .help("Recompiler les apps dont le projet est plus récent, supprimer les anciennes versions, copier les releases manquantes dans /Applications, puis commiter et pousser les projets")
                 .disabled(store.builds.isEmpty
                           || store.isScanning
+                          || store.isRunningMaintenance
+                          || store.isRunningGitAction
                           || store.rebuildingBundleID != nil)
             }
         }
@@ -274,7 +302,8 @@ private struct BuildList: View {
     let newerProjectBuilds: [String: Int]
     let activePromptProjects: [String]
     let installRevision: Int
-    let rebuildingBundleID: String?
+    /// Compilation ou baguette magique en cours.
+    let isRebuildDisabled: Bool
     let rebuildAction: (IPABuild) -> Void
     let installAction: (IPABuild) -> Void
     let deleteAction: (IPABuild) -> Void
@@ -325,7 +354,7 @@ private struct BuildList: View {
                 Button(build.platform == .macOS ? "Recompiler et exporter l’app" : "Recompiler et exporter l’IPA", systemImage: "hammer") {
                     rebuildAction(build)
                 }
-                .disabled(rebuildingBundleID != nil || isCompilationBlocked(build))
+                .disabled(isRebuildDisabled || isCompilationBlocked(build))
                 Button("Afficher dans le Finder", systemImage: "folder") {
                     NSWorkspace.shared.activateFileViewerSelecting([build.fileURL])
                 }
@@ -377,7 +406,7 @@ private struct BuildList: View {
                             Button("Recompiler", systemImage: "hammer") {
                                 rebuildAction(selected)
                             }
-                            .disabled(rebuildingBundleID != nil || isCompilationBlocked(selected))
+                            .disabled(isRebuildDisabled || isCompilationBlocked(selected))
                             if selected.platform == .macOS {
                                 Button("Copier dans /Applications", systemImage: "square.and.arrow.down") {
                                     installAction(selected)
@@ -412,6 +441,8 @@ private struct StatusCard: View {
     let detail: String
     var badge: String?
     var dismiss: (() -> Void)?
+    var actionTitle: LocalizedStringKey?
+    var action: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 12) {
@@ -429,7 +460,7 @@ private struct StatusCard: View {
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(state == .failure ? Color.red : Color.secondary)
-                    .lineLimit(6)
+                    .lineLimit(12)
                     .textSelection(.enabled)
                     .contentTransition(.opacity)
                     // Le texte complet reste lisible au survol s'il est tronqué.
@@ -443,6 +474,10 @@ private struct StatusCard: View {
                     .padding(.vertical, 2)
                     .background(.tint.opacity(0.15), in: .capsule)
                     .foregroundStyle(.tint)
+            }
+            if let actionTitle {
+                Button(actionTitle, action: action)
+                    .controlSize(.small)
             }
             if let dismiss {
                 Button("Fermer", systemImage: "xmark.circle.fill", action: dismiss)

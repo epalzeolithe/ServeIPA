@@ -107,6 +107,8 @@ final class ClientStore {
     var activePromptProjects: [String] = []
     /// Dernière révision de la liste des apps signalée par le serveur.
     var catalogRevision: String?
+    /// Apps dont le commit et le push restent à demander au Mac après une baguette magique.
+    var pendingCommits: [String] = []
     /// Jobs lancés d'ici, déjà notifiés et fermés ; conservés d'un lancement à l'autre.
     var ownedJobIDs = UserDefaults.standard.stringArray(forKey: "ownedJobs") ?? [] {
         didSet { UserDefaults.standard.set(ownedJobIDs, forKey: "ownedJobs") }
@@ -128,6 +130,16 @@ final class ClientStore {
     private var compilingInstalls: Set<String> = []
     /// Baguettes magiques dont la fin est attendue pour mettre à jour les apps installées ici.
     var followedMaintenances: Set<String> = []
+    /// Les mêmes, avec la date de la demande : l'attente reprend si ce client est quitté puis relancé.
+    var awaitedMaintenances = UserDefaults.standard.dictionary(forKey: "awaitedMaintenances") as? [String: Date] ?? [:] {
+        didSet { UserDefaults.standard.set(awaitedMaintenances, forKey: "awaitedMaintenances") }
+    }
+    /// Vrai si le dernier relevé des jobs du Mac a abouti.
+    var lastPollSucceeded = false
+    /// iPhone et iPad : une baguette magique a été lancée d'ici, les apps à installer sur l'appareil sont listées.
+    var showsDeviceUpdates = UserDefaults.standard.bool(forKey: "showsDeviceUpdates") {
+        didSet { UserDefaults.standard.set(showsDeviceUpdates, forKey: "showsDeviceUpdates") }
+    }
     private var downloadTask: Task<Void, Never>?
     /// Moment où le Mac a fini de transmettre l'IPA, pour fermer le suivi automatiquement (iOS).
     private var transferCompletedAt: Date?
@@ -234,6 +246,9 @@ final class ClientStore {
         #endif
         ClientNotifications.shared.requestAuthorization()
         await refresh()
+        #if os(macOS)
+        resumeAwaitedMaintenances()
+        #endif
         var cycle = 0
         while !Task.isCancelled {
             await pollRebuild()
@@ -542,6 +557,8 @@ final class ClientStore {
     /// après l'avoir fait recompiler sur le Mac si son projet Xcode a un numéro de build plus récent.
     func handle(_ url: URL) {
         guard url.scheme?.lowercased() == "serveipa" else { return }
+        // « serveipa:// » seul (« Lancer l'app » de rClaude) : le lien ouvre le client, sans rien installer.
+        if (url.host ?? "").isEmpty, ["", "/"].contains(url.path), url.query == nil { return }
         guard url.host?.lowercased() == "install", let name = Self.linkAppName(url) else {
             errorMessage = "Lien non reconnu. Format attendu : serveipa://install?app=NomDeLApp"
             return
@@ -733,6 +750,8 @@ final class ClientStore {
             await pollRebuild()
             #if os(macOS)
             await updateInstalledApps(afterMaintenance: jobID)
+            #else
+            showsDeviceUpdates = true
             #endif
         } catch ClientError.http(409) {
             errorMessage = "Une compilation est déjà en cours sur le Mac."
@@ -740,6 +759,31 @@ final class ClientStore {
             errorMessage = "Baguette magique indisponible (HTTP \(code)) : ServeIPA doit être mis à jour sur le Mac."
         } catch {
             errorMessage = "Baguette magique impossible : \(error.localizedDescription)"
+        }
+    }
+
+    #if !os(macOS)
+    /// Apps installées d'ici dont une release plus récente attend, après une baguette magique. Vide tant qu'elle
+    /// tourne. iOS demande une confirmation par app : chacune s'installe à la main.
+    var deviceUpdates: [RemoteApp] {
+        guard showsDeviceUpdates, !([rebuildJob].compactMap { $0 } + queuedJobs)
+            .contains(where: { $0.isMaintenance && !$0.isFinished }) else { return [] }
+        return latestApps.filter { installHistory[$0.bundleIdentifier]?.isOlder(than: $0) == true }
+    }
+    #endif
+
+    /// Demande au Mac de commiter et pousser ce qu'une baguette magique a laissé.
+    func commitPendingMaintenance() async {
+        do {
+            let base = try ServerAddress.parse(address)
+            let data = try await request(base.appending(path: "api/v1/maintenance/commit"), method: "POST")
+            struct Started: Decodable { let id: String }
+            track(try JSONDecoder().decode(Started.self, from: data).id)
+            await pollRebuild()
+        } catch ClientError.http(409) {
+            errorMessage = "Le Mac n’a plus rien à commiter, ou ne peut pas accepter la demande pour le moment."
+        } catch {
+            errorMessage = "Commit impossible : \(error.localizedDescription)"
         }
     }
 

@@ -113,6 +113,16 @@ struct RebuildJob: Decodable, Equatable, Identifiable {
     /// « maintenance » (baguette magique du Mac), « update » (ServeIPA) ou « git » (commit et push) ; absent sur
     /// les anciens serveurs.
     let kind: String?
+    /// Baguette magique : ce que le Mac n'a pas fait.
+    var remaining: [String]? = nil
+    /// Reprise automatique : job dont celui-ci termine le travail.
+    var followUpOf: String? = nil
+    /// Mise à jour du serveur que cette baguette a mise en file.
+    var serverUpdateID: String? = nil
+
+    var hasRemaining: Bool { remaining?.isEmpty == false }
+    /// Ce qui reste à faire, une ligne par point.
+    var remainingText: String? { hasRemaining ? remaining?.joined(separator: "\n") : nil }
 
     var isMaintenance: Bool { kind == "maintenance" }
     var isServerUpdate: Bool { kind == "update" }

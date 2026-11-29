@@ -257,7 +257,7 @@ struct ProjectScanView: View {
             }
             .keyboardShortcut(.defaultAction)
             .disabled(pendingSelection.isEmpty || store.isAddingProjects || store.rebuildingBundleID != nil
-                      || store.folderURL == nil)
+                      || store.isRunningMaintenance || store.folderURL == nil)
         }
         .padding()
     }

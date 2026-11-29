@@ -182,7 +182,9 @@ enum IPARebuilder {
         ) else { throw RebuildError.unreadableFolder(devRoot.path) }
 
         let escaped = NSRegularExpression.escapedPattern(for: bundleIdentifier)
-        let pattern = try NSRegularExpression(pattern: "PRODUCT_BUNDLE_IDENTIFIER = \"?\(escaped)\"?;")
+        // `project.pbxproj` (« CLÉ = valeur; ») et `project.xcproj` (« "CLÉ": "valeur" »).
+        let pattern = try NSRegularExpression(
+            pattern: "PRODUCT_BUNDLE_IDENTIFIER = \"?\(escaped)\"?;|\"PRODUCT_BUNDLE_IDENTIFIER[^\"]*\"\\s*:\\s*\"\(escaped)\"")
         var matches: [URL] = []
         var allProjects: [URL] = []
         for case let url as URL in enumerator {
@@ -192,8 +194,10 @@ enum IPARebuilder {
             }
             if url.pathExtension == "xcodeproj" { allProjects.append(url) }
             guard url.pathExtension == "xcodeproj",
-                  let text = try? String(contentsOf: url.appending(path: "project.pbxproj"), encoding: .utf8),
-                  pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { continue }
+                  ["project.pbxproj", "project.xcproj"].contains(where: { file in
+                      guard let text = try? String(contentsOf: url.appending(path: file), encoding: .utf8) else { return false }
+                      return pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+                  }) else { continue }
             matches.append(url)
         }
         let preferred = matches.first { $0.deletingPathExtension().lastPathComponent == appName }

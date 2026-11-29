@@ -14,6 +14,12 @@ nonisolated struct RebuildJob: Codable, Sendable {
     /// « rebuild » (une app), « maintenance » (baguette magique : recompilation, nettoyage, copie),
     /// « update » (mise à jour de ServeIPA) ou « git » (commit et push demandés par un client).
     var kind: String = "rebuild"
+    /// Baguette magique : ce qui n'a pas été fait.
+    var remaining: [String]? = nil
+    /// Reprise automatique : job dont celui-ci termine le travail.
+    var followUpOf: String? = nil
+    /// Mise à jour de ServeIPA que cette baguette a mise en file : les clients l'attendent avant d'installer.
+    var serverUpdateID: String? = nil
 
     var json: [String: Any] {
         var object: [String: Any] = [
@@ -21,6 +27,9 @@ nonisolated struct RebuildJob: Codable, Sendable {
             "step": step, "startedAt": startedAt.timeIntervalSince1970, "kind": kind
         ]
         object["error"] = error
+        object["remaining"] = remaining
+        object["followUpOf"] = followUpOf
+        object["serverUpdateID"] = serverUpdateID
         return object
     }
 }
@@ -72,6 +81,8 @@ final class OTAServer: @unchecked Sendable {
     var gitQueueHandler: (@Sendable (IPABuild, String, Bool) async -> String?)?
     /// Lance la baguette magique (`POST /api/v1/maintenance`, avec `git=1` pour commiter et pousser) ; retourne l'identifiant du job, ou nil si le Mac est occupé.
     var maintenanceHandler: (@Sendable (Bool) async -> String?)?
+    /// Commite et pousse ce qu'une baguette a laissé (`POST /api/v1/maintenance/commit`).
+    var maintenanceCommitHandler: (@Sendable () async -> String?)?
     /// Scanne le dossier des projets Xcode ; retourne le JSON `{"projects": […]}` (nil si le Mac est occupé).
     var projectsScanHandler: (@Sendable () async -> Data?)?
     /// Compile et ajoute un projet trouvé par le scan (identifiant du projet, plateforme).
@@ -85,6 +96,8 @@ final class OTAServer: @unchecked Sendable {
     private var finishedJobs: [RebuildJob] = []
     private var serverUpdateDetail: String?
     private var activePrompts: [String] = []
+    /// Apps dont le commit et le push peuvent être demandés (`POST /api/v1/maintenance/commit`).
+    private var pendingCommits: [String] = []
     /// Numéro de build du projet Xcode, par identifiant de build, quand il dépasse celui de la release.
     private var projectBuilds: [String: Int] = [:]
     /// Change dès que la liste des apps publiée change : les clients la relisent alors sans attendre.
@@ -152,6 +165,10 @@ final class OTAServer: @unchecked Sendable {
         lock.withLock { activePrompts = projects }
     }
 
+    func setPendingCommits(_ apps: [String]) {
+        lock.withLock { pendingCommits = apps }
+    }
+
     func setServerUpdate(_ detail: String?) {
         lock.withLock { serverUpdateDetail = detail }
     }
@@ -214,6 +231,12 @@ final class OTAServer: @unchecked Sendable {
         let query = targetParts.count > 1 ? String(targetParts[1]) : ""
         let path = encodedPath.removingPercentEncoding ?? encodedPath
         let current = lock.withLock { snapshot }
+
+        // Aucune route n'a d'authentification : une page web ouverte ailleurs ne doit pas pouvoir agir.
+        guard !Self.isForeignAction(method: method, headers: request, publicHost: current.publicURL?.host) else {
+            send(status: "403 Forbidden", body: Data("Cross-origin request".utf8), contentType: "text/plain", on: connection)
+            return
+        }
 
         if path.hasPrefix("/api/v1/") {
             respondToAPI(path: path, query: query, method: method, current: current, on: connection)
@@ -412,6 +435,7 @@ final class OTAServer: @unchecked Sendable {
             status["serverUpdate"] = update
             status["activePrompts"] = lock.withLock { activePrompts }
             status["catalogRevision"] = lock.withLock { catalogRevision }
+            status["pendingCommits"] = lock.withLock { pendingCommits }
             sendJSON(status, on: connection)
             return
         }
@@ -538,6 +562,20 @@ final class OTAServer: @unchecked Sendable {
             }
             return
         }
+        if path == "/api/v1/maintenance/commit", method == "POST" {
+            guard let maintenanceCommitHandler else {
+                sendJSON(["error": "Maintenance unavailable"], status: "503 Service Unavailable", on: connection)
+                return
+            }
+            Task {
+                if let jobID = await maintenanceCommitHandler() {
+                    self.sendJSON(["id": jobID], status: "202 Accepted", on: connection)
+                } else {
+                    self.sendJSON(["error": "Nothing to commit"], status: "409 Conflict", on: connection)
+                }
+            }
+            return
+        }
         if path == "/api/v1/maintenance", method == "POST" {
             guard let maintenanceHandler else {
                 sendJSON(["error": "Maintenance unavailable"], status: "503 Service Unavailable", on: connection)
@@ -627,19 +665,35 @@ final class OTAServer: @unchecked Sendable {
         let name = String(build.id.unicodeScalars.map { $0.properties.isAlphabetic || ("0"..."9").contains($0) ? Character($0) : "_" })
         let archive = directory.appending(path: name + ".zip")
         if FileManager.default.fileExists(atPath: archive.path) { return archive }
-        let partial = directory.appending(path: name + ".partial")
-        try? FileManager.default.removeItem(at: partial)
+        // Un fichier par demande : deux téléchargements simultanés n'écrivent pas dans le même.
+        let partial = directory.appending(path: "\(name).\(UUID().uuidString).partial")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         process.arguments = ["-c", "-k", "--keepParent", build.fileURL.path, partial.path]
         guard (try? process.run()) != nil else { return nil }
         process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              (try? FileManager.default.moveItem(at: partial, to: archive)) != nil else {
-            try? FileManager.default.removeItem(at: partial)
-            return nil
+        defer { try? FileManager.default.removeItem(at: partial) }
+        guard process.terminationStatus == 0 else { return nil }
+        // Le déplacement échoue si une autre demande a terminé la première : son archive est complète.
+        try? FileManager.default.moveItem(at: partial, to: archive)
+        return FileManager.default.fileExists(atPath: archive.path) ? archive : nil
+    }
+
+    /// Vrai pour une requête qui agit (autre que GET et HEAD) envoyée par une page d'une autre origine. Les clients
+    /// ServeIPA n'envoient ni `Origin` ni `Sec-Fetch-Site` ; la page web du serveur n'est admise que depuis son
+    /// adresse publique ou la boucle locale. L'en-tête `Host` n'est pas cru : un nom pointant vers ce Mac le forge.
+    nonisolated static func isForeignAction(method: String, headers: String, publicHost: String?) -> Bool {
+        guard method != "GET", method != "HEAD" else { return false }
+        var values: [String: String] = [:]
+        for line in headers.components(separatedBy: "\r\n").dropFirst() {
+            if line.isEmpty { break }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            values[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
-        return archive
+        if let site = values["sec-fetch-site"]?.lowercased(), site != "same-origin", site != "none" { return true }
+        guard let origin = values["origin"] else { return false }
+        guard let host = URL(string: origin)?.host?.lowercased() else { return true }
+        return !([publicHost?.lowercased(), "127.0.0.1", "localhost"].compactMap { $0 }.contains(host))
     }
 
     /// Nom du Mac tel qu'il est réglé dans Réglages Système ; le nom d'hôte, lui, dépend du réseau.

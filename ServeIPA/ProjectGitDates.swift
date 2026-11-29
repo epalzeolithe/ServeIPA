@@ -123,7 +123,9 @@ nonisolated enum CommittedBuild {
         }
         let hasCounter = counter != nil
             || FileManager.default.fileExists(atPath: folder.appending(path: ".build-number").path)
-        if build == nil, !hasCounter, let settings = show("\(project.lastPathComponent)/project.pbxproj") {
+        if build == nil, !hasCounter,
+           let settings = show("\(project.lastPathComponent)/project.pbxproj")
+            ?? show("\(project.lastPathComponent)/project.xcproj") {
             build = ProjectBuildNumber.currentProjectVersions(in: settings).max()
         }
         return build

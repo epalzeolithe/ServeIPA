@@ -53,6 +53,21 @@ nonisolated enum BuildLog {
     }
 }
 
+/// Commit demandé par un client, conservé tant qu'il attend : une relance de ServeIPA ne le perd pas.
+nonisolated struct QueuedGitRequest: Codable, Equatable, Sendable {
+    let jobID: String
+    let bundleIdentifier: String
+    let platform: String
+    let app: String
+    let message: String
+    let push: Bool
+    /// Noms sous lesquels un prompt peut désigner le projet, en plus de ceux de l'app.
+    var names: [String] = []
+    let date: Date
+
+    var key: String { "git/\(push)/\(bundleIdentifier)/\(message)" }
+}
+
 /// Demande d'un client en attente de son tour.
 struct QueuedJob {
     var job: RebuildJob
@@ -61,6 +76,8 @@ struct QueuedJob {
     let run: @MainActor (_ jobID: String) async -> Void
     /// Faux tant qu'un prompt rClaude interdit ce travail : les suivants passent devant.
     var isReady: @MainActor () -> Bool = { true }
+    /// Renseigné pour un commit.
+    var git: QueuedGitRequest? = nil
 }
 
 // MARK: - File d'attente, annulation et historique
@@ -74,18 +91,41 @@ extension IPAStore {
         rebuildingBundleID != nil || isAddingProjects || isRunningMaintenance || isScanningProjects || isRunningGitAction
     }
 
+    /// Vrai si rien dans la file ne s'oppose à une relance de ServeIPA ou à une reprise : seuls des commits en
+    /// attente d'un prompt peuvent y rester, et ils sont conservés.
+    var isQueueIdle: Bool { pendingJobs.allSatisfy { $0.git != nil && !$0.isReady() } }
+
+    /// Remet en file, sous leur identifiant, les commits qui attendaient au dernier arrêt.
+    func restoreGitRequests() {
+        for request in savedGitRequests {
+            let build = builds.filter { $0.bundleIdentifier == request.bundleIdentifier
+                && $0.platform.rawValue == request.platform }
+                .max { ($0.folderDate ?? $0.folderName) < ($1.folderDate ?? $1.folderName) }
+            if let build {
+                requeue(queuedGit(request, build: build))
+            } else {
+                let message = String(localized: "Commit abandonné : l’app n’est plus dans le dossier des IPA.")
+                record(RebuildJob(id: request.jobID, app: request.app, platform: request.platform, state: "failed",
+                                  step: message, error: message, startedAt: request.date, kind: "git"))
+            }
+        }
+        savedGitRequests = []
+    }
+
     /// Place une demande dans la file et retourne son identifiant ; celui de la demande identique déjà présente
     /// le cas échéant. Nil si elle ne peut pas être acceptée.
     func enqueue(app: String, platform: String, kind: String, key: String,
+                 jobID: String = UUID().uuidString,
                  isReady: @escaping @MainActor () -> Bool = { true },
+                 git: ((_ jobID: String) -> QueuedGitRequest)? = nil,
                  run: @escaping @MainActor (_ jobID: String) async -> Void) -> String? {
         guard folderURL != nil, !isInstallingUpdate else { return nil }
         if let waiting = pendingJobs.first(where: { $0.key == key }) { return waiting.job.id }
         if runningQueueKey == key, let currentJob, currentJob.state == "running" { return currentJob.id }
         guard pendingJobs.count < Self.maximumQueue else { return nil }
-        let job = RebuildJob(id: UUID().uuidString, app: app, platform: platform, state: "queued",
+        let job = RebuildJob(id: jobID, app: app, platform: platform, state: "queued",
                              step: String(localized: "En file d’attente"), error: nil, startedAt: Date(), kind: kind)
-        pendingJobs.append(QueuedJob(job: job, key: key, run: run, isReady: isReady))
+        pendingJobs.append(QueuedJob(job: job, key: key, run: run, isReady: isReady, git: git?(jobID)))
         refreshWaitingSteps()
         publishJobs()
         processQueue()
@@ -120,8 +160,9 @@ extension IPAStore {
         queueTask = Task {
             while !pendingJobs.isEmpty {
                 refreshWaitingSteps()
-                // La mise à jour de ServeIPA le relance et viderait la file : elle attend d'y être seule.
-                let onlyUpdates = pendingJobs.allSatisfy { $0.job.kind == "update" }
+                // La mise à jour de ServeIPA le relance et viderait la file : elle attend d'y être seule, hors
+                // commits en attente d'un prompt, qui sont conservés.
+                let onlyUpdates = pendingJobs.allSatisfy { $0.job.kind == "update" || $0.git != nil && !$0.isReady() }
                 guard !isBusy, !isInstallingUpdate,
                       let index = pendingJobs.firstIndex(where: {
                           ($0.job.kind != "update" || onlyUpdates) && $0.isReady()
@@ -172,6 +213,21 @@ extension IPAStore {
         jobHistory = Array(jobHistory.prefix(Self.maximumHistory))
         if let data = try? JSONEncoder().encode(jobHistory) {
             UserDefaults.standard.set(data, forKey: DefaultsKey.jobHistory)
+        }
+        publishJobs()
+    }
+
+    /// Modifie des jobs terminés, puis les conserve et les publie.
+    func updateHistory(_ change: (inout RebuildJob) -> Void) {
+        for index in jobHistory.indices { change(&jobHistory[index]) }
+        if let data = try? JSONEncoder().encode(jobHistory) {
+            UserDefaults.standard.set(data, forKey: DefaultsKey.jobHistory)
+        }
+        // Le job courant, terminé, est publié à part : il doit dire la même chose.
+        if let currentJob, currentJob.state != "running",
+           let updated = jobHistory.first(where: { $0.id == currentJob.id }) {
+            self.currentJob = updated
+            server?.setRebuildJob(updated)
         }
         publishJobs()
     }
@@ -285,7 +341,7 @@ extension IPAStore {
             isInstallingUpdate = true
             // Laisse au client le temps de lire cette étape avant l'arrêt du serveur.
             try? await Task.sleep(for: .seconds(3))
-            try await relaunch(with: app, to: SelfUpdater.installLocation, jobID: jobID, mustServe: true)
+            try await relaunch(with: app, to: SelfUpdater.installLocation, jobID: jobID)
         } catch {
             isInstallingUpdate = false
             let cancelled = cancelledJobID == jobID
@@ -332,9 +388,9 @@ extension IPAStore {
 
     /// Confie le remplacement de ServeIPA au script d'installation, puis quitte. Ne revient qu'en levant une
     /// erreur ; le serveur est alors redémarré.
-    func relaunch(with app: URL, to destination: URL, jobID: String, mustServe: Bool = false) async throws {
+    func relaunch(with app: URL, to destination: URL, jobID: String) async throws {
         let build = Bundle(url: app)?.infoDictionary?["CFBundleVersion"] as? String ?? ""
-        let serves = mustServe || serverState == .running
+        let serves = serverState == .running
         isInstallingUpdate = true
         let pending = PendingUpdate(jobID: jobID, build: build)
         UserDefaults.standard.set(try? JSONEncoder().encode(pending), forKey: DefaultsKey.pendingUpdate)

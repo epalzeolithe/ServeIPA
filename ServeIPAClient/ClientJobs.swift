@@ -13,6 +13,8 @@ struct BuildsStatus: Decodable {
     let activePrompts: [String]?
     /// Change avec la liste des apps (releases, builds des projets) ; absent sur les anciens serveurs.
     var catalogRevision: String? = nil
+    /// Apps dont le Mac attend qu'on lui demande le commit et le push ; absent sur les anciens serveurs.
+    var pendingCommits: [String]? = nil
 }
 
 /// Mise à jour du serveur lancée d'ici, suivie à travers son redémarrage.
@@ -210,7 +212,9 @@ extension ClientStore {
         serverUpdateDetail = nil
         activePromptProjects = []
         catalogRevision = nil
+        pendingCommits = []
         requestedProjects = [:]
+        lastPollSucceeded = false
     }
 
     func pollRebuild() async {
@@ -218,6 +222,7 @@ extension ClientStore {
             await pollServerUpdate()
             return
         }
+        lastPollSucceeded = false
         guard isConnected, let base = try? ServerAddress.parse(address) else { return }
         guard let status = try? await buildsStatus(base) else {
             rebuildJob = nil
@@ -225,6 +230,7 @@ extension ClientStore {
             activePromptProjects = []
             return
         }
+        lastPollSucceeded = true
         // Un job vient de se terminer ou le Mac signale un changement : la liste des apps est relue.
         if apply(status) { await refreshNow() }
     }
@@ -255,6 +261,7 @@ extension ClientStore {
         queuedJobs = status.queue ?? []
         serverUpdateDetail = status.serverUpdate
         activePromptProjects = status.activePrompts ?? []
+        pendingCommits = status.pendingCommits ?? []
         var finished = status.history ?? []
         // Un ancien serveur ne publie que le job courant.
         if let job = status.job, job.isFinished, !finished.contains(where: { $0.id == job.id }) {
@@ -262,6 +269,7 @@ extension ClientStore {
         }
         finished += localResults.filter { local in !finished.contains { $0.id == local.id } }
         jobHistory = finished
+        followMaintenanceFollowUps([status.job].compactMap { $0 } + queuedJobs + finished)
 
         let ids = Set(finished.map(\.id))
         let hasNew = knownFinishedIDs.map { !ids.isSubset(of: $0) } ?? false
@@ -285,16 +293,29 @@ extension ClientStore {
         notifiedJobIDs = Array((notifiedJobIDs + [job.id]).suffix(50))
         if job.state == "succeeded", !job.isGit { ownBuiltApps.insert(job.app) }
         if job.state != "cancelled" {
-            let title = job.state == "succeeded" ? "\(job.app) : terminé" : "\(job.app) : échec"
-            ClientNotifications.shared.post(.jobs, id: job.id, title: title, body: job.detail)
+            let title = job.state != "succeeded" ? "\(job.app) : échec"
+                : job.hasRemaining ? "\(job.app) : il reste à faire" : "\(job.app) : terminé"
+            let body = [job.remainingText, job.detail].compactMap { $0 }.joined(separator: "\n")
+            ClientNotifications.shared.post(.jobs, id: job.id, title: title, body: body)
         }
     }
 
-    /// Referme après quelques secondes les jobs lancés d'ici et terminés sans échec. Reprogrammé à chaque lancement :
+    /// Une reprise décidée par le Mac termine une baguette lancée d'ici : elle est suivie comme elle.
+    private func followMaintenanceFollowUps(_ jobs: [RebuildJob]) {
+        for job in jobs {
+            guard let origin = job.followUpOf, ownedJobIDs.contains(origin), !ownedJobIDs.contains(job.id) else { continue }
+            track(job.id)
+            #if os(macOS)
+            Task { await updateInstalledApps(afterMaintenance: job.id) }
+            #endif
+        }
+    }
+
+    /// Referme après quelques secondes les jobs lancés d'ici et terminés sans échec ni reste à faire. Reprogrammé à chaque lancement :
     /// la fermeture ne doit pas dépendre de la notification, qui n'a lieu qu'une fois (client quitté ou suspendu
     /// entre-temps).
     private func scheduleDismissal(_ job: RebuildJob) {
-        guard job.isFinished, job.state != "failed", ownedJobIDs.contains(job.id),
+        guard job.isFinished, job.state != "failed", !job.hasRemaining, ownedJobIDs.contains(job.id),
               !dismissedJobIDs.contains(job.id), scheduledDismissals.insert(job.id).inserted else { return }
         Task { [weak self] in
             try? await Task.sleep(for: Self.successDisplayTime)
@@ -376,6 +397,7 @@ extension ClientStore {
             let status = try await buildsStatus(base)
             guard serverUpdate?.jobID == update.jobID else { return }
             serverUpdate?.failures = 0
+            lastPollSucceeded = true
             let hasNew = apply(status)
             if jobHistory.contains(where: { $0.id == update.jobID }) {
                 serverUpdate = nil
@@ -397,6 +419,7 @@ extension ClientStore {
             }
             await refresh()
         } catch {
+            lastPollSucceeded = false
             guard serverUpdate?.jobID == update.jobID else { return }
             serverUpdate?.failures += 1
             if update.failures >= Self.maximumUpdateFailures {

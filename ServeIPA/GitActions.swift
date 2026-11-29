@@ -60,7 +60,13 @@ nonisolated enum GitActions {
 
     private static func run(_ arguments: [String], in folder: URL) -> (status: Int32, output: String) {
         let process = Process()
-        let output = Pipe()
+        // Un fichier plutôt qu'un tube : un ssh ou un hook resté en vie le garderait ouvert, et la lecture
+        // attendrait sa fin bien après l'arrêt de git.
+        let log = FileManager.default.temporaryDirectory.appending(path: "ServeIPA-git-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: log) }
+        guard FileManager.default.createFile(atPath: log.path, contents: nil),
+              let output = try? FileHandle(forWritingTo: log) else { return (-1, "Sortie de git impossible à écrire.") }
+        defer { try? output.close() }
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", folder.path] + arguments
         var environment = ProcessInfo.processInfo.environment
@@ -75,10 +81,14 @@ nonisolated enum GitActions {
         process.standardError = output
         do { try process.run() } catch { return (-1, error.localizedDescription) }
         let deadline = DispatchWorkItem { process.terminate() }
+        // Un git qui ignore la demande d'arrêt est tué.
+        let kill = DispatchWorkItem { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 10, execute: kill)
         process.waitUntilExit()
         deadline.cancel()
+        kill.cancel()
+        let data = (try? Data(contentsOf: log)) ?? Data()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 }

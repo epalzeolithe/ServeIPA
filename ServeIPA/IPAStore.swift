@@ -44,6 +44,9 @@ final class IPAStore {
         static let startServerAfterUpdate = "startServerAfterUpdate"
         static let pendingUpdate = "pendingUpdate"
         static let jobHistory = "jobHistory"
+        static let maintenanceRemainder = "maintenanceRemainder"
+        static let dismissedMaintenance = "dismissedMaintenance"
+        static let queuedGitRequests = "queuedGitRequests"
     }
 
     var builds: [IPABuild] = []
@@ -55,6 +58,21 @@ final class IPAStore {
     var isScanning = false
     /// Baguette magique en cours (manuelle, nightly ou demandée par un client).
     private(set) var isRunningMaintenance = false
+    /// Ce qu'une baguette magique reprendra dès que possible.
+    private var maintenanceRemainder = UserDefaults.standard.data(forKey: DefaultsKey.maintenanceRemainder)
+        .flatMap { try? JSONDecoder().decode(MaintenanceRemainder.self, from: $0) } {
+        didSet {
+            UserDefaults.standard.set(maintenanceRemainder.flatMap { try? JSONEncoder().encode($0) },
+                                      forKey: DefaultsKey.maintenanceRemainder)
+            server?.setPendingCommits(pendingCommitNames)
+        }
+    }
+    /// Bilan fermé à la main dans la fenêtre.
+    private var dismissedMaintenanceID = UserDefaults.standard.string(forKey: DefaultsKey.dismissedMaintenance) {
+        didSet { UserDefaults.standard.set(dismissedMaintenanceID, forKey: DefaultsKey.dismissedMaintenance) }
+    }
+    /// Vrai après le premier relevé des prompts : avant, aucune reprise ne peut les supposer terminés.
+    private var hasReadPrompts = false
     /// Identifiant de bundle de l'app en cours de recompilation, son étape et la dernière erreur.
     var rebuildingBundleID: String?
     var rebuildStatus: String?
@@ -67,7 +85,15 @@ final class IPAStore {
     private(set) var installRevision = 0
     var currentJob: RebuildJob?
     /// Demandes des clients en attente, et la tâche qui les exécute l'une après l'autre.
-    var pendingJobs: [QueuedJob] = []
+    var pendingJobs: [QueuedJob] = [] {
+        didSet {
+            let requests = pendingJobs.compactMap(\.git)
+            UserDefaults.standard.set(try? JSONEncoder().encode(requests), forKey: DefaultsKey.queuedGitRequests)
+        }
+    }
+    /// Commits qui attendaient au dernier arrêt, remis en file au lancement.
+    var savedGitRequests = UserDefaults.standard.data(forKey: DefaultsKey.queuedGitRequests)
+        .flatMap { try? JSONDecoder().decode([QueuedGitRequest].self, from: $0) } ?? []
     var queueTask: Task<Void, Never>?
     var runningQueueKey: String?
     /// Derniers jobs terminés, du plus récent au plus ancien.
@@ -258,7 +284,7 @@ final class IPAStore {
     /// Recompile ServeIPA depuis son projet (macOS, Release), puis le remplace et le relance.
     func updateServeIPA() async {
         guard rebuildingBundleID == nil, !isAddingProjects, !isRunningMaintenance, !isRunningGitAction,
-              pendingJobs.isEmpty else {
+              isQueueIdle else {
             rebuildError = String(localized: "Un travail est en cours ou en file. Réessayez quand il sera terminé.")
             return
         }
@@ -428,11 +454,22 @@ final class IPAStore {
     /// Met en file le commit (et push) demandé par un client ; retourne l'identifiant du job. Il attend son tour et,
     /// le cas échéant, la fin du prompt rClaude sur le projet.
     func startRemoteGitAction(_ build: IPABuild, message: String, push: Bool) -> String? {
-        enqueue(app: build.name, platform: build.platform.rawValue, kind: "git",
-                key: "git/\(push)/\(build.bundleIdentifier)/\(message)",
-                isReady: gitReadiness(build, names: [])) { [weak self] jobID in
-            await self?.runQueuedGitAction(build, message: message, push: push, jobID: jobID)
+        let request = { (jobID: String) in
+            QueuedGitRequest(jobID: jobID, bundleIdentifier: build.bundleIdentifier, platform: build.platform.rawValue,
+                             app: build.name, message: message, push: push, date: Date())
         }
+        return enqueue(app: build.name, platform: build.platform.rawValue, kind: "git", key: request("").key,
+                       isReady: gitReadiness(build, names: []), git: request) { [weak self] jobID in
+            await self?.runQueuedGitAction(build, request: request(jobID))
+        }
+    }
+
+    func queuedGit(_ request: QueuedGitRequest, build: IPABuild) -> QueuedJob {
+        QueuedJob(job: RebuildJob(id: request.jobID, app: request.app, platform: request.platform, state: "queued",
+                                  step: "", error: nil, startedAt: request.date, kind: "git"),
+                  key: request.key,
+                  run: { [weak self] _ in await self?.runQueuedGitAction(build, request: request) },
+                  isReady: gitReadiness(build, names: request.names), git: request)
     }
 
     private func gitReadiness(_ build: IPABuild, names: [String]) -> @MainActor () -> Bool {
@@ -444,22 +481,20 @@ final class IPAStore {
         }
     }
 
-    private func runQueuedGitAction(_ build: IPABuild, message: String, push: Bool, jobID: String) async {
+    private func runQueuedGitAction(_ build: IPABuild, request: QueuedGitRequest) async {
         // Réservé avant toute suspension : aucune compilation ne démarre pendant git.
         isRunningGitAction = true
         defer { isRunningGitAction = false }
+        let jobID = request.jobID
         let job = RebuildJob(id: jobID, app: build.name, platform: build.platform.rawValue, state: "running",
-                             step: push ? String(localized: "Commit et push…") : String(localized: "Commit…"),
+                             step: request.push ? String(localized: "Commit et push…") : String(localized: "Commit…"),
                              error: nil, startedAt: Date(), kind: "git")
-        switch await attemptGitAction(build, message: message, push: push, onStart: { self.beginJob(job) }) {
+        switch await attemptGitAction(build, message: request.message, push: request.push,
+                                      onStart: { self.beginJob(job) }) {
         case .promptRunning(let names):
-            requeue(QueuedJob(job: RebuildJob(id: jobID, app: job.app, platform: job.platform, state: "queued",
-                                              step: "", error: nil, startedAt: job.startedAt, kind: "git"),
-                              key: "git/\(push)/\(build.bundleIdentifier)/\(message)",
-                              run: { [weak self] id in
-                                  await self?.runQueuedGitAction(build, message: message, push: push, jobID: id)
-                              },
-                              isReady: gitReadiness(build, names: names)))
+            var waiting = request
+            waiting.names = names
+            requeue(queuedGit(waiting, build: build))
         case .done(let result):
             // Un échec avant git (projet introuvable) n'a pas encore publié le job.
             if currentJob?.id != jobID { beginJob(job) }
@@ -501,6 +536,12 @@ final class IPAStore {
             }.value
         } catch {
             result = GitActionResult(succeeded: false, message: error.localizedDescription)
+        }
+        // Poussé à la main : la baguette n'a plus à le proposer.
+        if push, result.succeeded {
+            var done = MaintenanceRemainder()
+            done.commits = [build.bundleIdentifier]
+            maintenanceRemainder = maintenanceRemainder?.removing(done)
         }
         // Les dates et numéros de commit et de push sont relus sans attendre.
         lastGitRead = .distantPast
@@ -607,20 +648,33 @@ final class IPAStore {
     /// Builds les plus récents dont le projet Xcode est à un numéro de build plus avancé.
     var outdatedBuilds: [IPABuild] { builds.filter { newerProjectBuilds[$0.id] != nil } }
 
-    /// Recompile, l'un après l'autre, chaque app dont le projet est plus récent que sa release, puis
-    /// (si `clean`) supprime les anciennes versions. Retourne les échecs.
-    @discardableResult
-    func updateOutdatedBuilds(thenClean clean: Bool) async -> [String] {
-        while isScanning { try? await Task.sleep(for: .milliseconds(100)) }
-        guard !isAddingProjects, rebuildingBundleID == nil else {
-            return [String(localized: "Une compilation est déjà en cours.")]
-        }
-        // Les projets sur lesquels un prompt tourne sont laissés pour plus tard.
-        let targets = outdatedBuilds.filter { !isCompilationBlocked($0) }
+    /// Résultat des recompilations d'une maintenance.
+    private struct RebuildReport {
+        var compiled = 0
+        var compiledApps: Set<String> = []
         var failures: [String] = []
+        var failedApps: Set<String> = []
+        /// Laissées de côté à cause d'un prompt rClaude.
+        var blocked: [IPABuild] = []
+    }
+
+    /// Recompile, l'un après l'autre, chacun de ces builds dépassés, puis (si `clean`) supprime les anciennes
+    /// versions. Un projet sur lequel un prompt tourne au moment de son tour est laissé pour plus tard.
+    private func recompile(_ targets: [IPABuild], thenClean clean: Bool) async -> RebuildReport {
+        while isScanning { try? await Task.sleep(for: .milliseconds(100)) }
+        var report = RebuildReport()
+        guard !isAddingProjects, rebuildingBundleID == nil else {
+            report.failures = [String(localized: "Une compilation est déjà en cours.")]
+            report.failedApps = Set(targets.map(\.bundleIdentifier))
+            return report
+        }
         let jobID = currentJob?.id
         for (index, build) in targets.enumerated() {
-            if let jobID, cancelledJobID == jobID { return failures }
+            if let jobID, cancelledJobID == jobID { return report }
+            if isCompilationBlocked(build) {
+                report.blocked.append(build)
+                continue
+            }
             let position = "\(index + 1)/\(targets.count)"
             let error = await runRebuild(
                 label: build.bundleIdentifier, bundleIdentifier: build.bundleIdentifier, appName: build.name,
@@ -631,15 +685,20 @@ final class IPAStore {
                     self?.updateJob(onlyIfRunning: true) { $0.step = status }
                 }
             )
-            if let jobID, cancelledJobID == jobID { return failures }
-            if let error { failures.append("\(build.name) (\(build.platform.rawValue)) : \(error)") }
+            if let jobID, cancelledJobID == jobID { return report }
+            if let error {
+                report.failures.append("\(build.name) (\(build.platform.rawValue)) : \(error)")
+                report.failedApps.insert(build.bundleIdentifier)
+            } else {
+                report.compiled += 1
+                report.compiledApps.insert(build.bundleIdentifier)
+            }
         }
         if clean, jobID == nil || cancelledJobID != jobID {
             updateJob(onlyIfRunning: true) { $0.step = String(localized: "Suppression des anciennes versions…") }
             await cleanOldVersions()
         }
-        if !failures.isEmpty { rebuildError = failures.joined(separator: "\n\n") }
-        return failures
+        return report
     }
 
     /// Recompile l'app de ce build depuis son projet Xcode (dossier parent du dossier des IPA)
@@ -742,9 +801,12 @@ final class IPAStore {
                             jobID: String = UUID().uuidString,
                             reportsError: Bool = true, managesJob: Bool = true,
                             onStep: (@MainActor (String) -> Void)? = nil) async -> String? {
-        // Pendant une maintenance, ses propres commits viennent après ses compilations.
-        guard let folderURL, rebuildingBundleID == nil, !isRunningGitAction else {
-            return String(localized: "Une compilation ou une action git est en cours, ou le dossier des IPA n’est pas choisi.")
+        // Pendant une maintenance, seules ses compilations (`managesJob` faux) sont admises : une autre prendrait la
+        // place de son job. Ses commits viennent après elles.
+        guard let folderURL, rebuildingBundleID == nil, !isRunningGitAction, !(managesJob && isRunningMaintenance) else {
+            let message = String(localized: "Une compilation, une action git ou la baguette magique est en cours, ou le dossier des IPA n’est pas choisi.")
+            if reportsError { rebuildError = message }
+            return message
         }
         var failure: String?
         rebuildingBundleID = label
@@ -965,95 +1027,142 @@ final class IPAStore {
             .sorted { $0.name < $1.name }
     }
 
-    /// Copie dans /Applications les dernières releases macOS manquantes. ServeIPA lui-même passe en dernier,
-    /// car son installation relance l'app.
-    @discardableResult
-    func installMissingReleases() async -> (installed: Int, failures: [String]) {
-        let targets = missingInstallBuilds.sorted { !isRunningApp($0) && isRunningApp($1) }
+    private struct InstallReport {
         var installed = 0
         var failures: [String] = []
-        postponedApps = []
-        for build in targets {
-            // Relancer ServeIPA viderait la file : son installation attend qu'elle soit vide.
-            if isRunningApp(build), !pendingJobs.isEmpty { continue }
-            if let error = await install(build) {
-                failures.append("\(build.name) : \(error)")
-            } else if !postponedApps.contains(build.name) {
-                installed += 1
-            }
-        }
-        if !failures.isEmpty {
-            installMessage = String(localized: "Installation impossible :\n\(failures.joined(separator: "\n"))")
-        } else if installed > 0 {
-            installMessage = String(localized: "\(installed) app(s) installée(s) dans /Applications.")
-        }
-        if !postponedApps.isEmpty {
-            let names = postponedApps.formatted()
-            installMessage = [installMessage, String(localized: "Reportées (ouvertes ou occupées) : \(names).")]
-                .compactMap { $0 }.joined(separator: "\n")
-        }
-        return (installed, failures)
+        /// Restées ouvertes ou occupées.
+        var postponed: [IPABuild] = []
+        /// Release de ServeIPA à installer : jamais ici, car sa relance interromprait la maintenance.
+        var ownRelease: IPABuild?
     }
 
-    /// Recompile les apps dépassées (si `rebuild`), supprime les anciennes versions (si `clean`),
-    /// puis copie dans /Applications les releases manquantes.
-    /// Publie un job « maintenance » que les clients suivent via `GET /api/v1/builds`.
+    /// Copie dans /Applications les dernières releases macOS manquantes (celles de `apps` seulement, s'il est donné).
+    private func installMissingReleases(only apps: Set<String>?) async -> InstallReport {
+        var report = InstallReport()
+        postponedApps = []
+        for build in missingInstallBuilds where apps?.contains(build.bundleIdentifier) ?? true {
+            if isRunningApp(build) {
+                report.ownRelease = build
+            } else if let error = await install(build) {
+                report.failures.append("\(build.name) : \(error)")
+            } else if postponedApps.contains(build.name) {
+                report.postponed.append(build)
+            } else {
+                report.installed += 1
+            }
+        }
+        if !report.failures.isEmpty {
+            installMessage = String(localized: "Installation impossible :\n\(report.failures.joined(separator: "\n"))")
+        }
+        return report
+    }
+
+    /// Recompile les apps dépassées (si `rebuild`), supprime les anciennes versions (si `clean`), copie dans
+    /// /Applications les releases manquantes, commite et pousse (si `commitAndPush`), puis met ServeIPA à jour en
+    /// dernier. Publie un job « maintenance » que les clients suivent via `GET /api/v1/builds` ; ce qui n'a pas pu
+    /// être fait y est listé et, quand c'est possible, repris plus tard (`followUp`).
     func runMaintenance(rebuild requested: Bool?, clean: Bool, commitAndPush: Bool = false,
-                        jobID: String = UUID().uuidString) async {
-        guard !isRunningMaintenance, !isRunningGitAction else { return }
+                        jobID: String = UUID().uuidString, followUp: MaintenanceRemainder? = nil) async {
+        guard !isRunningMaintenance else { return }
+        guard !isRunningGitAction else {
+            rebuildError = String(localized: "Une action git est en cours : relancez la baguette magique ensuite.")
+            return
+        }
         isRunningMaintenance = true
         defer { isRunningMaintenance = false }
-        let job = RebuildJob(id: jobID, app: String(localized: "Baguette magique"), platform: "Mac", state: "running",
+        var job = RebuildJob(id: jobID, app: String(localized: "Baguette magique"), platform: "Mac", state: "running",
                              step: String(localized: "Préparation…"), error: nil, startedAt: Date(), kind: "maintenance")
+        // Seule une reprise automatique amène des releases à installer : un commit demandé n'est pas une suite à suivre.
+        job.followUpOf = followUp?.hasAutomaticWork == true ? followUp?.origin : nil
         beginJob(job)
-
         // Sans choix imposé, on recompile si un projet est plus récent que sa release.
         if requested == nil { await updateNewerProjectBuilds() }
-        let rebuild = requested ?? !outdatedBuilds.isEmpty
-        let blockedNames = rebuild ? outdatedBuilds.filter { isCompilationBlocked($0) }.map(\.name) : []
-        let rebuilt = rebuild ? outdatedBuilds.count - blockedNames.count : 0
+        // Une reprise ne touche qu'aux apps qui attendaient.
+        let compileScope = followUp?.prompts
+        let commitScope = followUp?.commits
+        let installScope = followUp.map { $0.prompts.union($0.installs) }
+        let targets = outdatedBuilds.filter { compileScope?.contains($0.bundleIdentifier) ?? true }
+        let rebuild = requested ?? !targets.isEmpty
         let oldBefore = oldBuildCount
-        var failures: [String] = []
-        var rebuildFailures = 0
+        var compilation = RebuildReport()
         if rebuild {
-            let rebuildErrors = await updateOutdatedBuilds(thenClean: clean)
-            rebuildFailures = rebuildErrors.count
-            failures += rebuildErrors
+            compilation = await recompile(targets, thenClean: clean)
         } else if clean, cancelledJobID != jobID {
             updateJob { $0.step = String(localized: "Suppression des anciennes versions…") }
             await cleanOldVersions()
         }
-        if cancelledJobID == jobID {
-            updateJob { $0.state = "cancelled"; $0.step = String(localized: "Baguette magique annulée.") }
-            return
-        }
+        // Apps à compiler qui ne l'ont pas été : elles ne seront pas proposées au commit.
+        let notBuilt = rebuild ? Set(targets.map(\.bundleIdentifier)).subtracting(compilation.compiledApps) : []
+        if await abandonIfCancelled(jobID, followUp: followUp, notBuilt: notBuilt) { return }
         updateJob { $0.step = String(localized: "Copie dans /Applications…") }
-        let install = await installMissingReleases()
-        failures += install.failures
+        let install = await installMissingReleases(only: installScope)
+        var failures = compilation.failures + install.failures
         // Après les compilations : le commit contient les numéros de build obtenus.
-        var gitSummary: String?
+        var git = GitReport()
         if commitAndPush, cancelledJobID != jobID {
-            let git = await commitAndPushProjects(jobID: jobID, rebuildFailures: failures)
-            gitSummary = git.summary
+            git = await commitAndPushProjects(jobID: jobID, only: commitScope,
+                                              waitingBuilds: Set(compilation.blocked.map(\.bundleIdentifier)),
+                                              failedApps: compilation.failedApps)
             failures += git.failures
         }
-        if cancelledJobID == jobID {
-            updateJob { $0.state = "cancelled"; $0.step = String(localized: "Baguette magique annulée.") }
-            return
+        if await abandonIfCancelled(jobID, followUp: followUp, notBuilt: notBuilt) { return }
+
+        var leftover = MaintenanceRemainder(origin: jobID)
+        leftover.prompts = Set(compilation.blocked.map(\.bundleIdentifier))
+        leftover.installs = Set(install.postponed.map(\.bundleIdentifier))
+        // Bloqués par un prompt, ou en échec : à redemander.
+        leftover.commits = git.blockedApps.union(git.failedApps)
+        var remaining: [String] = []
+        if !compilation.blocked.isEmpty {
+            let names = compilation.blocked.map { "\($0.name) (\($0.platform.rawValue))" }.formatted()
+            remaining.append(String(localized: "Non recompilées (prompt rClaude en cours), reprise ensuite : \(names)."))
+        }
+        if !git.blockedProjects.isEmpty {
+            remaining.append(String(localized: "Non commités (prompt rClaude en cours), à demander ensuite : \(git.blockedProjects.formatted())."))
+        }
+        if !install.postponed.isEmpty {
+            let names = install.postponed.map(\.name).formatted()
+            remaining.append(String(localized: "Ouvertes ou occupées, installées dès leur fermeture : \(names)."))
+        }
+        remaining += git.unfinished
+        if rebuild { remaining += await stillOutdated(in: compileScope, excluding: compilation) }
+
+        var summary = String(localized: "\(compilation.compiled) recompilée(s), \(max(0, oldBefore + compilation.compiled - oldBuildCount)) ancienne(s) version(s) supprimée(s), \(install.installed) copiée(s) dans /Applications.")
+        if let gitSummary = git.summary { summary += " " + gitSummary }
+
+        // ServeIPA en tout dernier : sa mise à jour passe par la file, une fois ce bilan enregistré.
+        var serverUpdateID: String?
+        if let own = install.ownRelease, Int(own.build) ?? 0 > Int(AppBuildInfo.current.build) ?? 0 {
+            if isSelfUpdateBlocked {
+                leftover.installs.insert(own.bundleIdentifier)
+                remaining.append(String(localized: "ServeIPA (build \(own.build)) sera installé à la fin du prompt rClaude."))
+            } else if let id = startRemoteServerUpdate() {
+                serverUpdateID = id
+                summary += " " + String(localized: "ServeIPA (build \(own.build)) est installé juste après.")
+            } else {
+                remaining.append(String(localized: "ServeIPA (build \(own.build)) n’a pas été installé."))
+            }
         }
 
-        let removed = max(0, oldBefore + rebuilt - oldBuildCount)
-        var summary = String(localized: "\(max(0, rebuilt - rebuildFailures)) recompilée(s), \(removed) ancienne(s) version(s) supprimée(s), \(install.installed) copiée(s) dans /Applications.")
-        if !postponedApps.isEmpty {
-            let names = postponedApps.formatted()
-            summary += " " + String(localized: "Reportées (ouvertes ou occupées) : \(names).")
+        // Ce que cette reprise a traité n'attend plus ; ce qu'elle laisse est ajouté.
+        let before = followUp.map { maintenanceRemainder?.removing($0) } ?? maintenanceRemainder
+        maintenanceRemainder = MaintenanceRemainder.merging(before, with: leftover, rebuilt: requested != false,
+                                                           committed: commitAndPush, isFollowUp: followUp != nil)
+        // Un projet dont la compilation a échoué n'est pas proposé au commit.
+        let withdrawn = await withdrawCommits(of: compilation.failedApps)
+        if !withdrawn.isEmpty {
+            remaining.append(String(localized: "Retirés des commits à demander, compilation en échec : \(withdrawn.formatted())."))
         }
-        if !blockedNames.isEmpty {
-            summary += " " + String(localized: "Non recompilées (prompt rClaude en cours) : \(blockedNames.formatted()).")
+        // Ce bilan remplace les précédents : il porte aussi ce qui attendait déjà.
+        if let earlier = maintenanceRemainder?.removing(leftover) { remaining += waitingDescription(earlier) }
+        if !pendingCommitNames.isEmpty {
+            remaining.append(String(localized: "Commit et push à demander : \(pendingCommitNames.formatted())."))
         }
-        if let gitSummary { summary += " " + gitSummary }
+        supersedeMaintenanceReports()
         updateJob {
             $0.step = summary
+            $0.remaining = remaining.isEmpty ? nil : remaining
+            $0.serverUpdateID = serverUpdateID
             if failures.isEmpty {
                 $0.state = "succeeded"
             } else {
@@ -1063,37 +1172,192 @@ final class IPAStore {
         }
     }
 
-    /// Stage, commit et push de chaque projet des apps servies, une fois par dossier. Sont laissés de côté : les
-    /// dossiers hors dépôt, ceux sur lesquels un prompt tourne et ceux dont la recompilation vient d'échouer.
-    private func commitAndPushProjects(jobID: String, rebuildFailures: [String]) async
-        -> (summary: String, failures: [String]) {
-        guard let folderURL, let devRoot = effectiveProjectsFolder else { return ("", []) }
+    /// Si l'annulation de cette maintenance est demandée, la clôt et retourne vrai. Une reprise annulée n'est pas
+    /// retentée.
+    private func abandonIfCancelled(_ jobID: String, followUp: MaintenanceRemainder?,
+                                    notBuilt: Set<String>) async -> Bool {
+        guard cancelledJobID == jobID else { return false }
+        if var handled = followUp {
+            handled.commits = []
+            maintenanceRemainder = maintenanceRemainder?.removing(handled)
+        }
+        _ = await withdrawCommits(of: notBuilt)
+        updateJob { $0.state = "cancelled"; $0.step = String(localized: "Baguette magique annulée.") }
+        return true
+    }
+
+    /// Retire des commits à demander ces apps et celles qui partagent leur projet ; retourne les noms retirés.
+    private func withdrawCommits(of apps: Set<String>) async -> [String] {
+        guard !apps.isEmpty, let pending = maintenanceRemainder, !pending.commits.isEmpty,
+              let folderURL, let devRoot = effectiveProjectsFolder else { return [] }
+        let served = builds.filter { apps.contains($0.bundleIdentifier) || pending.commits.contains($0.bundleIdentifier) }
+        let shared = await Task.detached { () -> Set<String> in
+            var folders: [String: URL] = [:]
+            for build in served {
+                folders[build.bundleIdentifier] = ProjectLocator.find(
+                    bundleIdentifier: build.bundleIdentifier, appName: build.name,
+                    devRoot: devRoot, ipaRoot: folderURL)?.deletingLastPathComponent()
+            }
+            let broken = Set(apps.compactMap { folders[$0] })
+            return apps.union(folders.filter { broken.contains($0.value) }.keys)
+        }.value
+        var withdrawn = MaintenanceRemainder()
+        withdrawn.commits = (maintenanceRemainder?.commits ?? []).intersection(shared)
+        maintenanceRemainder = maintenanceRemainder?.removing(withdrawn)
+        return names(of: withdrawn.commits)
+    }
+
+    /// Releases toujours dépassées après leur compilation : un compteur qui avance à chaque build, ou des sources
+    /// modifiées entre-temps.
+    private func stillOutdated(in apps: Set<String>?, excluding compilation: RebuildReport) async -> [String] {
+        projectsChanged = true
+        await updateNewerProjectBuilds()
+        let blocked = Set(compilation.blocked.map(\.bundleIdentifier))
+        return outdatedBuilds.filter {
+            (apps?.contains($0.bundleIdentifier) ?? true) && !blocked.contains($0.bundleIdentifier)
+                && !compilation.failedApps.contains($0.bundleIdentifier)
+        }.map { build in
+            String(localized: "\(build.name) (\(build.platform.rawValue)) reste en retard : release \(build.build), projet \(newerProjectBuilds[build.id] ?? 0).")
+        }
+    }
+
+    /// Apps dont le commit et le push peuvent être demandés, publiées tant qu'il en reste.
+    var pendingCommitNames: [String] { names(of: maintenanceRemainder?.commitsToRequest ?? []) }
+
+    private func names(of apps: Set<String>) -> [String] {
+        Set(apps.map { app in builds.first { $0.bundleIdentifier == app }?.name ?? app }).sorted()
+    }
+
+    private func waitingDescription(_ waiting: MaintenanceRemainder) -> [String] {
+        var lines: [String] = []
+        if !waiting.prompts.isEmpty {
+            lines.append(String(localized: "Toujours à recompiler après un prompt rClaude : \(names(of: waiting.prompts).formatted())."))
+        }
+        if !waiting.installs.isEmpty {
+            lines.append(String(localized: "Toujours à installer : \(names(of: waiting.installs).formatted())."))
+        }
+        return lines
+    }
+
+    /// Les bilans précédents ne disent plus ce qui reste à faire : les clients cessent alors de l'afficher.
+    private func supersedeMaintenanceReports() {
+        updateHistory { job in
+            guard job.kind == "maintenance" else { return }
+            job.remaining = nil
+        }
+    }
+
+    /// Reprend les compilations et installations laissées par une baguette magique, dès que les prompts sont
+    /// terminés ou les apps fermées. Rien n'est commité.
+    private func resumeMaintenanceIfReady() {
+        guard let pending = maintenanceRemainder else { return }
+        guard !pending.isExpired() else {
+            maintenanceRemainder = nil
+            let latest = jobHistory.first { $0.kind == "maintenance" }?.id
+            updateHistory { job in
+                guard job.id == latest, job.remaining != nil else { return }
+                job.remaining?.append(String(localized: "Attente abandonnée après 24 h."))
+            }
+            return
+        }
+        guard pending.hasAutomaticWork, hasReadPrompts, !builds.isEmpty, !isBusy, !isInstallingUpdate,
+              isQueueIdle else { return }
+        let ready = pending.ready(
+            promptEnded: { app in !builds.contains { $0.bundleIdentifier == app && isCompilationBlocked($0) } },
+            canInstall: { app in
+                if app == Bundle.main.bundleIdentifier { return !isSelfUpdateBlocked }
+                return !NSRunningApplication.runningApplications(withBundleIdentifier: app)
+                    .contains { $0.bundleURL?.path.hasPrefix("/Applications/") == true }
+            })
+        guard ready.hasAutomaticWork else { return }
+        // Rien n'est retiré ici : la reprise le fait une fois terminée.
+        _ = enqueue(app: String(localized: "Baguette magique"), platform: "Mac", kind: "maintenance",
+                    key: "maintenance/reprise") { [weak self] jobID in
+            await self?.runMaintenance(rebuild: ready.prompts.isEmpty ? false : nil, clean: false,
+                                       jobID: jobID, followUp: ready)
+        }
+    }
+
+    /// Met en file le commit et le push laissés par une baguette magique, à la demande ; retourne l'identifiant du
+    /// job, ou nil s'il n'y a rien à commiter.
+    @discardableResult
+    func startPendingCommits() -> String? {
+        guard let pending = maintenanceRemainder, !pending.commitsToRequest.isEmpty else { return nil }
+        var scope = MaintenanceRemainder(origin: pending.origin)
+        scope.commits = pending.commitsToRequest
+        return enqueue(app: String(localized: "Baguette magique"), platform: "Mac", kind: "maintenance",
+                       key: "maintenance/commit") { [weak self] jobID in
+            await self?.runMaintenance(rebuild: false, clean: false, commitAndPush: true, jobID: jobID,
+                                       followUp: scope)
+        }
+    }
+
+    /// Baguette magique à montrer dans la fenêtre : celle en cours, sinon la dernière du jour non fermée.
+    var maintenanceCard: RebuildJob? {
+        if let currentJob, currentJob.kind == "maintenance", currentJob.state == "running" { return currentJob }
+        guard let last = jobHistory.first(where: { $0.kind == "maintenance" }), last.id != dismissedMaintenanceID,
+              Date().timeIntervalSince(last.startedAt) < 86_400 else { return nil }
+        return last
+    }
+
+    func dismissMaintenance(_ id: String) {
+        dismissedMaintenanceID = id
+    }
+
+    private struct GitReport {
+        var summary: String?
+        var failures: [String] = []
+        /// Projets (dossiers) et apps dont le commit attend la fin d'un prompt.
+        var blockedProjects: [String] = []
+        var blockedApps: Set<String> = []
+        /// Apps dont le commit ou le push a échoué.
+        var failedApps: Set<String> = []
+        /// Projets que la maintenance n'a pas pu commiter ou pousser.
+        var unfinished: [String] = []
+    }
+
+    /// Stage, commit et push de chaque projet des apps servies (de `apps` seulement, s'il est donné), une fois par
+    /// dossier. Sont laissés de côté, et signalés : les projets introuvables ou hors dépôt, ceux sur lesquels un
+    /// prompt tourne et ceux dont la recompilation vient d'échouer.
+    private func commitAndPushProjects(jobID: String, only apps: Set<String>?, waitingBuilds: Set<String>,
+                                       failedApps: Set<String>) async -> GitReport {
+        var report = GitReport()
+        guard let folderURL, let devRoot = effectiveProjectsFolder else { return report }
         isRunningGitAction = true
         defer { isRunningGitAction = false }
-        let apps = builds
-        let projects = await Task.detached {
+        let served = builds.filter { apps?.contains($0.bundleIdentifier) ?? true }
+        guard !served.isEmpty else { return report }
+        let (projects, missing) = await Task.detached {
             var byFolder: [URL: (project: URL, builds: [IPABuild])] = [:]
-            for build in apps {
+            var missing: Set<String> = []
+            for build in served {
                 guard let project = try? IPARebuilder.findProject(bundleIdentifier: build.bundleIdentifier, appName: build.name,
-                                                                  devRoot: devRoot, ipaRoot: folderURL) else { continue }
+                                                                  devRoot: devRoot, ipaRoot: folderURL) else {
+                    missing.insert(build.name)
+                    continue
+                }
                 byFolder[project.deletingLastPathComponent(), default: (project, [])].builds.append(build)
             }
-            return byFolder.sorted { $0.key.path < $1.key.path }
+            return (byFolder.sorted { $0.key.path < $1.key.path }, missing.sorted())
         }.value
+        if !missing.isEmpty {
+            report.unfinished.append(String(localized: "Projet introuvable, rien commité : \(missing.formatted())."))
+        }
 
         var committed = 0
         var pushed = 0
         var skipped: [String] = []
-        var failures: [String] = []
         for (folder, entry) in projects {
             if cancelledJobID == jobID { break }
             let name = folder.lastPathComponent
-            if entry.builds.contains(where: { isCompilationBlocked($0) }) {
-                skipped.append(String(localized: "\(name) (prompt en cours)"))
+            // Un projet qui attend sa compilation n'est pas commité, même si son prompt vient de finir.
+            if entry.builds.contains(where: { isCompilationBlocked($0) || waitingBuilds.contains($0.bundleIdentifier) }) {
+                report.blockedProjects.append(name)
+                report.blockedApps.formUnion(entry.builds.map(\.bundleIdentifier))
                 continue
             }
-            if entry.builds.contains(where: { build in rebuildFailures.contains { $0.hasPrefix("\(build.name) (") } }) {
-                skipped.append(String(localized: "\(name) (échec précédent)"))
+            if entry.builds.contains(where: { failedApps.contains($0.bundleIdentifier) }) {
+                report.unfinished.append(String(localized: "\(name) : non commité, sa recompilation a échoué."))
                 continue
             }
             updateJob { $0.step = String(localized: "Commit et push de \(name)…") }
@@ -1104,10 +1368,14 @@ final class IPAStore {
                 let message = ProjectBuildNumber.read(project: project).map { "Build \($0)" } ?? "Mise à jour"
                 return (GitActions.commit(folder: folder, message: message, push: pushes), pushes)
             }.value
-            guard let outcome else { continue }
+            guard let outcome else {
+                skipped.append(String(localized: "\(name) (hors dépôt git)"))
+                continue
+            }
             if outcome.result.committed { committed += 1 }
             if !outcome.result.succeeded {
-                failures.append("\(name) : \(outcome.result.message)")
+                report.failures.append("\(name) : \(outcome.result.message)")
+                report.failedApps.formUnion(entry.builds.map(\.bundleIdentifier))
             } else if outcome.pushes {
                 pushed += 1
             } else {
@@ -1117,7 +1385,8 @@ final class IPAStore {
         lastGitRead = .distantPast
         var summary = String(localized: "Git : \(committed) commit(s), \(pushed) projet(s) à jour sur le dépôt distant.")
         if !skipped.isEmpty { summary += " " + String(localized: "À noter : \(skipped.formatted()).") }
-        return (summary, failures)
+        report.summary = summary
+        return report
     }
 
     /// Met en file la maintenance demandée par un client distant ; retourne l'identifiant du job. Les commits et
@@ -1223,6 +1492,9 @@ final class IPAStore {
             newServer.maintenanceHandler = { [weak self] commitAndPush in
                 await self?.startRemoteMaintenance(commitAndPush: commitAndPush)
             }
+            newServer.maintenanceCommitHandler = { [weak self] in
+                await self?.startPendingCommits()
+            }
             newServer.projectsScanHandler = { [weak self] in
                 await self?.remoteProjectsJSON()
             }
@@ -1240,6 +1512,7 @@ final class IPAStore {
             newServer.setServerUpdate(serverUpdateDetail)
             newServer.setProjectBuilds(newerProjectBuilds)
             newServer.setProjectGitDates(projectGitDates)
+            newServer.setPendingCommits(pendingCommitNames)
             server = newServer
             try newServer.start()
             try await Tailscale.serve(port: port)
@@ -1294,6 +1567,7 @@ final class IPAStore {
         let resumesAfterUpdate = UserDefaults.standard.bool(forKey: DefaultsKey.startServerAfterUpdate)
         UserDefaults.standard.removeObject(forKey: DefaultsKey.startServerAfterUpdate)
         resolvePendingUpdate()
+        restoreGitRequests()
         // Boucle à part : une compilation longue ne doit pas figer l'indicateur.
         Task { await watchPrompts() }
         if startServerAutomatically || resumesAfterUpdate {
@@ -1307,6 +1581,7 @@ final class IPAStore {
         while !Task.isCancelled {
             let projects = await Task.detached { PromptActivity.projects(in: PromptActivity.commands()) }.value
             if projects != activePromptProjects { activePromptProjects = projects }
+            hasReadPrompts = true
             server?.setActivePrompts(projects)
             try? await Task.sleep(for: .seconds(3))
         }
@@ -1327,6 +1602,7 @@ final class IPAStore {
                 lastUpdateCheck = Date()
                 await checkForServerUpdate()
             }
+            resumeMaintenanceIfReady()
             await runNightlyBuildIfDue()
         }
     }
@@ -1402,7 +1678,7 @@ final class IPAStore {
     private func runNightlyBuildIfDue(now: Date = Date()) async {
         guard nightlyBuild, serverState == .running,
               Calendar.current.component(.hour, from: now) == 1,
-              !isScanning, !isBusy, pendingJobs.isEmpty else { return }
+              !isScanning, !isBusy, isQueueIdle else { return }
         let today = Calendar.current.startOfDay(for: now)
         if let last = UserDefaults.standard.object(forKey: DefaultsKey.lastNightlyRun) as? Date,
            Calendar.current.isDate(last, inSameDayAs: today) { return }

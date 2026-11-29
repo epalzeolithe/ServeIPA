@@ -213,33 +213,70 @@ extension ClientStore {
     /// ServeIPA passe en avant-dernier et ce client en dernier, car sa relance interrompt la série.
     func updateInstalledApps() async {
         guard updateBatch == nil, downloadingAppID == nil else { return }
+        // Les apps plus anciennes mais bloquées ne sont pas installées : elles sont signalées.
+        let notes = latestApps.compactMap { app -> String? in
+            guard let reason = installBlockedMessage(app),
+                  installedApp(app)?.record.isOlder(than: app) == true else { return nil }
+            return "\(app.name) non mise à jour. \(reason)"
+        }
         let rank = { (app: RemoteApp) -> Int in
             app.bundleIdentifier == Bundle.main.bundleIdentifier ? 2 : self.isServerApp(app) ? 1 : 0
         }
         let targets = outdatedInstalledApps.sorted { rank($0) < rank($1) }
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else {
+            if !notes.isEmpty { errorMessage = notes.joined(separator: "\n") }
+            return
+        }
         var failures: [String] = []
-        var postponedSelf = false
         for (index, app) in targets.enumerated() {
-            // Se remplacer relance ce client et effacerait les échecs à signaler.
-            if app.bundleIdentifier == Bundle.main.bundleIdentifier, !failures.isEmpty {
-                postponedSelf = true
-                continue
-            }
+            let isSelf = app.bundleIdentifier == Bundle.main.bundleIdentifier
+            // Se remplacer relance ce client : les échecs à signaler sont gardés pour son prochain lancement.
+            if isSelf { saveUpdateReport(failures + notes) }
             updateBatch = (index, targets.count)
             let error = await installMac(app, reportsError: false, inBatch: true)
-            if let error { failures.append("\(app.name) : \(error)") }
+            if let error {
+                failures.append("\(app.name) : \(error)")
+                if isSelf { saveUpdateReport([]) }
+            }
         }
         updateBatch = nil
-        let done = targets.count - failures.count - (postponedSelf ? 1 : 0)
+        let done = targets.count - failures.count
         downloadedFile = nil
-        var summary = failures.isEmpty
+        let summary = failures.isEmpty
             ? "\(done) app(s) mise(s) à jour."
             : "\(done) mise(s) à jour, \(failures.count) échec(s)."
-        if postponedSelf { summary += " ServeIPAClient n’a pas été mis à jour : relancez la mise à jour." }
-        if failures.isEmpty, !postponedSelf { showSuccess(summary) } else { downloadMessage = summary }
+        if failures.isEmpty, notes.isEmpty { showSuccess(summary) } else { downloadMessage = summary }
         announceInstallation("Mise à jour des apps terminée", summary)
-        if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
+        if !failures.isEmpty || !notes.isEmpty { errorMessage = (failures + notes).joined(separator: "\n") }
+    }
+
+    private func saveUpdateReport(_ lines: [String]) {
+        if lines.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "pendingUpdateReport")
+        } else {
+            UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: "pendingUpdateReport")
+        }
+    }
+
+    private static let lostMaintenanceMessage =
+        "La fin de la baguette magique n’a pas pu être suivie : les apps de ce Mac n’ont pas été mises à jour. Utilisez « Mettre à jour les apps installées »."
+
+    /// Au lancement : reprend l'attente des baguettes demandées avant que ce client soit quitté.
+    func resumeAwaitedMaintenances() {
+        let expired = awaitedMaintenances.filter { Date().timeIntervalSince($0.value) >= 86_400 }
+        if !expired.isEmpty {
+            awaitedMaintenances = awaitedMaintenances.filter { expired[$0.key] == nil }
+            errorMessage = Self.lostMaintenanceMessage
+        }
+        for jobID in awaitedMaintenances.keys {
+            Task { await updateInstalledApps(afterMaintenance: jobID) }
+        }
+    }
+
+    /// Relève les jobs du Mac, après avoir repris contact s'il avait été perdu.
+    private func pollMaintenance() async {
+        if !isConnected, serverUpdate == nil { await refreshNow() }
+        await pollRebuild()
     }
 
     /// Attend la fin de la baguette magique sur le Mac serveur, puis met à jour les apps installées ici. Un échec
@@ -248,25 +285,53 @@ extension ClientStore {
         // Le serveur rend le même identifiant pour une demande déjà en file.
         guard followedMaintenances.insert(jobID).inserted else { return }
         defer { followedMaintenances.remove(jobID) }
+        if awaitedMaintenances[jobID] == nil { awaitedMaintenances[jobID] = Date() }
         var missing = 0
         while true {
             if let job = job(jobID) {
-                if job.state == "cancelled" { return }
+                if job.state == "cancelled" {
+                    awaitedMaintenances[jobID] = nil
+                    return
+                }
                 if job.isFinished { break }
                 missing = 0
-            } else {
-                // Environ 5 minutes sans nouvelles : serveur changé ou redémarré sans garder ce travail.
+            } else if lastPollSucceeded {
+                // Le Mac répond sans connaître ce travail (environ 5 minutes) : redémarrage ou autre serveur.
+                // Un serveur injoignable, lui, est attendu.
                 missing += 1
-                if missing >= 150 { return }
+                if missing >= 150 {
+                    awaitedMaintenances[jobID] = nil
+                    errorMessage = Self.lostMaintenanceMessage
+                    return
+                }
             }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            await pollRebuild()
+            await pollMaintenance()
         }
+        // Le Mac met ServeIPA à jour après son bilan : les installations d'ici attendent la fin de ce travail, que
+        // le serveur inscrit à son historique une fois relancé. Son silence pendant la relance n'est pas une fin.
+        if let updateID = job(jobID)?.serverUpdateID {
+            var unknown = 0
+            while self.job(updateID)?.isFinished != true {
+                // Environ 5 minutes de réponses sans ce travail : on installe ce qui est disponible.
+                if lastPollSucceeded, self.job(updateID) == nil { unknown += 1 }
+                if unknown >= 150 { break }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                await pollMaintenance()
+            }
+        }
+        // La liste doit venir d'un serveur joignable : vide, elle ferait croire qu'il n'y a rien à installer.
         await refreshNow()
+        while !isConnected {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await refreshNow()
+        }
         // Une installation à la fois.
         while isInstalling {
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
         }
+        // Retirée avant d'installer : ce client peut se relancer pendant la série.
+        awaitedMaintenances[jobID] = nil
         await updateInstalledApps()
     }
 
@@ -469,11 +534,15 @@ extension ClientStore {
         NSApplication.shared.terminate(nil)
     }
 
-    /// Au lancement : signale l'échec de la dernière mise à jour de ce client.
+    /// Au lancement : signale l'échec de la dernière mise à jour de ce client, et les apps qu'une mise à jour
+    /// groupée n'avait pas pu installer avant de le relancer.
     func reportFailedSelfUpdate() {
-        guard let message = try? String(contentsOf: Self.selfUpdateFailure, encoding: .utf8) else { return }
+        let failure = try? String(contentsOf: Self.selfUpdateFailure, encoding: .utf8)
         try? FileManager.default.removeItem(at: Self.selfUpdateFailure)
-        errorMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let report = UserDefaults.standard.string(forKey: "pendingUpdateReport")
+        UserDefaults.standard.removeObject(forKey: "pendingUpdateReport")
+        let lines = [failure?.trimmingCharacters(in: .whitespacesAndNewlines), report].compactMap { $0 }
+        if !lines.isEmpty { errorMessage = lines.joined(separator: "\n") }
     }
 }
 #endif

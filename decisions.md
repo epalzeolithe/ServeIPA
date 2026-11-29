@@ -212,3 +212,29 @@
 ## 2026-11-29 — Nom du serveur dans le titre du client
 
 - Le nom du Mac serveur (par exemple « Lucifer ») s’affiche sous « ServeIPA Client » quand le serveur est accessible. Rien n’est affiché si le nom n’est pas connu.
+
+## 2026-11-29 — La baguette magique va jusqu’au bout
+
+- Ordre : recompilation, nettoyage, copie dans /Applications, commit et push, bilan, puis mise à jour de ServeIPA en dernier par la file. Sa relance ne coupe plus la baguette.
+- Ce qui n’a pas pu être fait est publié dans `remaining` et reste affiché (fenêtre du serveur, clients) jusqu’à fermeture.
+- Reprise automatique pendant 24 h, conservée d’un lancement à l’autre : compilation et commit à la fin du prompt rClaude, installation à la fermeture de l’app. Le job de reprise porte `followUpOf` ; le client qui a demandé la baguette le suit.
+- Une release encore dépassée après sa compilation est signalée. Les projets hors dépôt git ou sans dépôt distant sont nommés dans le bilan.
+- Client Mac : l’attente survit à un redémarrage du client ; il se met à jour même si une autre app échoue, et signale les échecs à son lancement suivant.
+- iPhone et iPad : après une baguette lancée d’ici, section « À installer sur cet appareil » (apps installées par ce client).
+- La recherche de projet lit aussi `project.xcproj`.
+- Hors de ce dépôt : RaceBoxStudio n’avance son numéro que si ses sources changent ; les empreintes des autres projets couvrent tout le dossier des sources, le projet Xcode et les scripts.
+
+## 2026-11-29 — Corrections après le second audit
+
+- Remplace la reprise précédente : compilation et installation reprennent seules, **jamais le commit ni le push**. Ils attendent le bouton « Commiter et pousser » (serveur et clients, `POST /api/v1/maintenance/commit`).
+- Un élément en attente n'est retiré qu'une fois sa reprise terminée (ou annulée). Une baguette sans compilation ne retire pas les compilations en attente.
+- Le dernier bilan porte tout ce qui reste ; les précédents perdent leur « reste à faire ».
+- Le client Mac attend la fin du job `serverUpdateID` et un serveur joignable avant d'installer.
+- Les requêtes qui agissent sont refusées si elles viennent d'une autre origine (`Origin`, `Sec-Fetch-Site`). Les routes restent sans authentification.
+- Les commits à demander sont un état à part (`pendingCommits` dans `GET /api/v1/builds`), affiché en bandeau sur le serveur et tous les clients. Un push en échec y reste ; un projet dont la compilation échoue ou est annulée en est retiré ; un push fait à la main aussi.
+- Un commit en attente d'un prompt ne bloque plus la mise à jour de ServeIPA ni les reprises ; les commits en file survivent à un redémarrage.
+- Aucune compilation manuelle pendant une baguette. Archive Mac : un fichier temporaire par demande. Git : sortie dans un fichier, arrêt forcé 10 s après la limite de 90 s.
+
+## 2026-11-29 — `serveipa://` seul ouvre le client
+
+- Un lien sans commande (`serveipa://`, ouvert par « Lancer l’app » de rClaude) ouvre le client sans erreur et sans rien installer. Les autres liens non reconnus affichent toujours l’erreur.
