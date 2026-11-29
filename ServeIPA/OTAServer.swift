@@ -11,8 +11,8 @@ nonisolated struct RebuildJob: Codable, Sendable {
     var step: String
     var error: String?
     var startedAt: Date
-    /// « rebuild » (une app), « maintenance » (baguette magique : recompilation, nettoyage, copie)
-    /// ou « update » (mise à jour de ServeIPA).
+    /// « rebuild » (une app), « maintenance » (baguette magique : recompilation, nettoyage, copie),
+    /// « update » (mise à jour de ServeIPA) ou « git » (commit et push demandés par un client).
     var kind: String = "rebuild"
 
     var json: [String: Any] {
@@ -68,6 +68,8 @@ final class OTAServer: @unchecked Sendable {
     var rebuildHandler: (@Sendable (IPABuild) async -> String?)?
     /// Indexe et valide le projet d'une app, puis pousse au besoin (`POST /api/v1/git?app=…&message=…&push=1`).
     var gitHandler: (@Sendable (IPABuild, String, Bool) async -> GitActionResult)?
+    /// Met la même action en file (`queue=1`) ; retourne l'identifiant du job, ou nil si elle est refusée.
+    var gitQueueHandler: (@Sendable (IPABuild, String, Bool) async -> String?)?
     /// Lance la baguette magique (`POST /api/v1/maintenance`, avec `git=1` pour commiter et pousser) ; retourne l'identifiant du job, ou nil si le Mac est occupé.
     var maintenanceHandler: (@Sendable (Bool) async -> String?)?
     /// Scanne le dossier des projets Xcode ; retourne le JSON `{"projects": […]}` (nil si le Mac est occupé).
@@ -470,6 +472,18 @@ final class OTAServer: @unchecked Sendable {
                 return
             }
             let push = Self.queryValue("push", in: query) == "1"
+            // Sans `queue=1` (anciens clients), la réponse attend la fin de git.
+            if Self.queryValue("queue", in: query) == "1", let gitQueueHandler {
+                Task {
+                    if let jobID = await gitQueueHandler(build, message, push) {
+                        self.sendJSON(["id": jobID], status: "202 Accepted", on: connection)
+                    } else {
+                        self.sendJSON(["error": "Le Mac ne peut pas accepter cette demande pour le moment."],
+                                      status: "409 Conflict", on: connection)
+                    }
+                }
+                return
+            }
             Task {
                 let result = await gitHandler(build, message, push)
                 self.sendJSON([result.succeeded ? "message" : "error": result.message],

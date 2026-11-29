@@ -110,11 +110,13 @@ struct RebuildJob: Decodable, Equatable, Identifiable {
     let state: String
     let step: String
     let error: String?
-    /// « maintenance » (baguette magique du Mac) ou « update » (ServeIPA) ; absent sur les anciens serveurs.
+    /// « maintenance » (baguette magique du Mac), « update » (ServeIPA) ou « git » (commit et push) ; absent sur
+    /// les anciens serveurs.
     let kind: String?
 
     var isMaintenance: Bool { kind == "maintenance" }
     var isServerUpdate: Bool { kind == "update" }
+    var isGit: Bool { kind == "git" }
     var isFinished: Bool { state != "queued" && state != "running" }
 
     /// État d'une mise à jour déduit par le client, quand le serveur ne peut pas le publier.
@@ -127,15 +129,16 @@ struct RebuildJob: Decodable, Equatable, Identifiable {
     func title(on mac: String) -> String {
         if isMaintenance { return state == "running" ? "Baguette magique sur \(mac)" : "Baguette magique" }
         if isServerUpdate { return "Mise à jour du serveur" }
+        if isGit { return "Git · \(app)" }
         return state == "running" ? "Recompilation de \(app)" : "\(app) · \(platform)"
     }
 
     /// Étape en cours, bilan ou erreur.
     var detail: String {
         switch state {
-        case "queued": "En file d’attente"
+        case "queued": step.isEmpty ? "En file d’attente" : step
         case "cancelled": "Annulé"
-        case "succeeded": isMaintenance || isServerUpdate ? step : "Terminé — le nouveau build est dans la liste."
+        case "succeeded": isMaintenance || isServerUpdate || isGit ? step : "Terminé — le nouveau build est dans la liste."
         case "failed": error ?? "La compilation a échoué."
         default: step
         }

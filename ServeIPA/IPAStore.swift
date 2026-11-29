@@ -257,8 +257,9 @@ final class IPAStore {
 
     /// Recompile ServeIPA depuis son projet (macOS, Release), puis le remplace et le relance.
     func updateServeIPA() async {
-        guard rebuildingBundleID == nil, !isAddingProjects, !isRunningMaintenance, pendingJobs.isEmpty else {
-            rebuildError = String(localized: "Une compilation est déjà en cours. Réessayez quand elle sera terminée.")
+        guard rebuildingBundleID == nil, !isAddingProjects, !isRunningMaintenance, !isRunningGitAction,
+              pendingJobs.isEmpty else {
+            rebuildError = String(localized: "Un travail est en cours ou en file. Réessayez quand il sera terminé.")
             return
         }
         guard let folderURL, let devRoot = effectiveProjectsFolder else {
@@ -396,24 +397,88 @@ final class IPAStore {
     private var isDeclaringSchemes = false
     /// Dossier du projet de ServeIPA, connu après la première recherche de mise à jour.
     var ownProjectFolder: URL?
-    private var isRunningGitAction = false
+    var isRunningGitAction = false
     private var lastGitRead = Date.distantPast
     private var gitDatesReleases: Set<String> = []
 
-    /// Stage et commit (puis push) du projet d'une app, à la demande d'un client. Refusé pendant une compilation,
-    /// qui écrit dans les projets, ou une autre action git.
+    /// Issue d'une tentative d'action git.
+    private enum GitAttempt {
+        case done(GitActionResult)
+        /// Un prompt rClaude tourne sur le projet ; noms sous lesquels il peut être désigné.
+        case promptRunning(names: [String])
+    }
+
+    /// Stage et commit (puis push) immédiats, pour les clients qui attendent la réponse. Refusé si le Mac est occupé
+    /// ou pendant un prompt.
     func runGitAction(_ build: IPABuild, message: String, push: Bool) async -> GitActionResult {
-        guard !isRunningGitAction, !isBusy else {
+        guard !isBusy else {
             return GitActionResult(succeeded: false, message: "Le Mac est occupé (compilation ou autre action git).")
         }
         let blocked = GitActionResult(succeeded: false,
                                       message: "Un prompt rClaude est en cours sur ce projet : commit et push impossibles.")
         guard !isCompilationBlocked(build) else { return blocked }
-        guard let folderURL, let devRoot = effectiveProjectsFolder else {
-            return GitActionResult(succeeded: false, message: "Le dossier des projets n’est pas choisi sur le Mac.")
-        }
         isRunningGitAction = true
         defer { isRunningGitAction = false }
+        switch await attemptGitAction(build, message: message, push: push) {
+        case .done(let result): return result
+        case .promptRunning: return blocked
+        }
+    }
+
+    /// Met en file le commit (et push) demandé par un client ; retourne l'identifiant du job. Il attend son tour et,
+    /// le cas échéant, la fin du prompt rClaude sur le projet.
+    func startRemoteGitAction(_ build: IPABuild, message: String, push: Bool) -> String? {
+        enqueue(app: build.name, platform: build.platform.rawValue, kind: "git",
+                key: "git/\(push)/\(build.bundleIdentifier)/\(message)",
+                isReady: gitReadiness(build, names: [])) { [weak self] jobID in
+            await self?.runQueuedGitAction(build, message: message, push: push, jobID: jobID)
+        }
+    }
+
+    private func gitReadiness(_ build: IPABuild, names: [String]) -> @MainActor () -> Bool {
+        { [weak self] in
+            guard let self else { return true }
+            return !PromptActivity.blocksCompilation(activePromptProjects,
+                                                     names: [build.name, build.displayName] + names,
+                                                     bundleIdentifier: build.bundleIdentifier)
+        }
+    }
+
+    private func runQueuedGitAction(_ build: IPABuild, message: String, push: Bool, jobID: String) async {
+        // Réservé avant toute suspension : aucune compilation ne démarre pendant git.
+        isRunningGitAction = true
+        defer { isRunningGitAction = false }
+        let job = RebuildJob(id: jobID, app: build.name, platform: build.platform.rawValue, state: "running",
+                             step: push ? String(localized: "Commit et push…") : String(localized: "Commit…"),
+                             error: nil, startedAt: Date(), kind: "git")
+        switch await attemptGitAction(build, message: message, push: push, onStart: { self.beginJob(job) }) {
+        case .promptRunning(let names):
+            requeue(QueuedJob(job: RebuildJob(id: jobID, app: job.app, platform: job.platform, state: "queued",
+                                              step: "", error: nil, startedAt: job.startedAt, kind: "git"),
+                              key: "git/\(push)/\(build.bundleIdentifier)/\(message)",
+                              run: { [weak self] id in
+                                  await self?.runQueuedGitAction(build, message: message, push: push, jobID: id)
+                              },
+                              isReady: gitReadiness(build, names: names)))
+        case .done(let result):
+            // Un échec avant git (projet introuvable) n'a pas encore publié le job.
+            if currentJob?.id != jobID { beginJob(job) }
+            if let log = BuildLog.url(jobID: jobID) { BuildLog.append(result.message, to: log) }
+            updateJob {
+                $0.state = result.succeeded ? "succeeded" : "failed"
+                $0.step = result.message
+                $0.error = result.succeeded ? nil : result.message
+            }
+        }
+    }
+
+    /// Cherche le projet, vérifie qu'aucun prompt ne tourne dessus, puis lance git. L'appelant réserve le Mac
+    /// (`isRunningGitAction`).
+    private func attemptGitAction(_ build: IPABuild, message: String, push: Bool,
+                                  onStart: () -> Void = {}) async -> GitAttempt {
+        guard let folderURL, let devRoot = effectiveProjectsFolder else {
+            return .done(GitActionResult(succeeded: false, message: "Le dossier des projets n’est pas choisi sur le Mac."))
+        }
         let result: GitActionResult
         do {
             let project = try await Task.detached {
@@ -423,23 +488,24 @@ final class IPAStore {
             let folder = project.deletingLastPathComponent()
             // Le prompt peut porter le nom du projet ou de son dossier, et non celui de l'app. Relevé juste avant git.
             let prompts = await Task.detached { PromptActivity.projects(in: PromptActivity.commands()) }.value
-            if PromptActivity.blocksCompilation(
-                prompts, names: [build.name, build.displayName, folder.lastPathComponent,
-                                 project.deletingPathExtension().lastPathComponent],
-                bundleIdentifier: build.bundleIdentifier) {
-                result = blocked
-            } else {
-                result = await Task.detached {
-                    GitActions.commit(folder: folder, message: message, push: push)
-                }.value
+            let names = [folder.lastPathComponent, project.deletingPathExtension().lastPathComponent]
+            if PromptActivity.blocksCompilation(prompts, names: [build.name, build.displayName] + names,
+                                                bundleIdentifier: build.bundleIdentifier) {
+                // La file se fie à ce relevé, plus récent que celui de la boucle.
+                activePromptProjects = prompts
+                return .promptRunning(names: names)
             }
+            onStart()
+            result = await Task.detached {
+                GitActions.commit(folder: folder, message: message, push: push)
+            }.value
         } catch {
             result = GitActionResult(succeeded: false, message: error.localizedDescription)
         }
         // Les dates et numéros de commit et de push sont relus sans attendre.
         lastGitRead = .distantPast
         Task { await updateNewerProjectBuilds() }
-        return result
+        return .done(result)
     }
 
     /// Compare le build le plus récent de chaque app au numéro de build courant de son projet Xcode. Une demande
@@ -676,8 +742,9 @@ final class IPAStore {
                             jobID: String = UUID().uuidString,
                             reportsError: Bool = true, managesJob: Bool = true,
                             onStep: (@MainActor (String) -> Void)? = nil) async -> String? {
-        guard let folderURL, rebuildingBundleID == nil else {
-            return String(localized: "Une compilation est déjà en cours, ou le dossier des IPA n’est pas choisi.")
+        // Pendant une maintenance, ses propres commits viennent après ses compilations.
+        guard let folderURL, rebuildingBundleID == nil, !isRunningGitAction else {
+            return String(localized: "Une compilation ou une action git est en cours, ou le dossier des IPA n’est pas choisi.")
         }
         var failure: String?
         rebuildingBundleID = label
@@ -933,7 +1000,7 @@ final class IPAStore {
     /// Publie un job « maintenance » que les clients suivent via `GET /api/v1/builds`.
     func runMaintenance(rebuild requested: Bool?, clean: Bool, commitAndPush: Bool = false,
                         jobID: String = UUID().uuidString) async {
-        guard !isRunningMaintenance else { return }
+        guard !isRunningMaintenance, !isRunningGitAction else { return }
         isRunningMaintenance = true
         defer { isRunningMaintenance = false }
         let job = RebuildJob(id: jobID, app: String(localized: "Baguette magique"), platform: "Mac", state: "running",
@@ -1149,6 +1216,9 @@ final class IPAStore {
             newServer.gitHandler = { [weak self] build, message, push in
                 await self?.runGitAction(build, message: message, push: push)
                     ?? GitActionResult(succeeded: false, message: "ServeIPA n’est pas disponible.")
+            }
+            newServer.gitQueueHandler = { [weak self] build, message, push in
+                await self?.startRemoteGitAction(build, message: message, push: push)
             }
             newServer.maintenanceHandler = { [weak self] commitAndPush in
                 await self?.startRemoteMaintenance(commitAndPush: commitAndPush)

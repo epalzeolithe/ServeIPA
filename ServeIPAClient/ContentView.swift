@@ -261,8 +261,7 @@ struct ContentView: View {
                           commitMessage = "Build \(app.projectBuild ?? Int(app.build) ?? 0)"
                           gitRequest = (app, push)
                       },
-                      commitDisabled: !store.isConnected || store.committingAppIDs.contains(app.id)
-                          || store.isCompilationBlocked(app),
+                      commitDisabled: !store.isConnected || store.committingAppIDs.contains(app.id),
                       delete: { appToDelete = app })
             #if os(macOS)
             // Double-clic : ouvre l'app installée dans Applications (pas le build du serveur).
@@ -570,7 +569,7 @@ struct ContentView: View {
                 }
                 Button("Annuler", role: .cancel) { gitRequest = nil }
             } message: { request in
-                Text("Tous les fichiers modifiés ou nouveaux du projet « \(request.app.name) » seront ajoutés au commit sur le Mac serveur\(request.push ? ", puis poussés vers le dépôt distant" : "").")
+                Text("Tous les fichiers modifiés ou nouveaux du projet « \(request.app.name) » seront ajoutés au commit sur le Mac serveur\(request.push ? ", puis poussés vers le dépôt distant" : ""). Si le Mac est occupé ou qu’un prompt rClaude tourne sur ce projet, la demande attend son tour et inclut les changements faits entre-temps.")
             }
             .confirmationDialog("Supprimer cet IPA du serveur ?", isPresented: Binding(
                 get: { appToDelete != nil }, set: { if !$0 { appToDelete = nil } }
@@ -642,7 +641,17 @@ private struct AppRow: View {
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
+
+    /// La ligne de détails (date, taille, commit, push) est omise sur iPhone en portrait, faute de place.
+    private var showsDetails: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom != .phone || verticalSizeClass == .compact
+        #else
+        true
+        #endif
+    }
 
     /// Compiler et Lancer encadrent le bouton d'installation sur Mac, et sur iPad quand la largeur le permet.
     private var showsAllButtons: Bool {
@@ -683,10 +692,12 @@ private struct AppRow: View {
                 // propre ligne ; en dernier recours (iPhone en portrait), le nom occupe seul toute la largeur
                 // (sur deux lignes au besoin) et la version passe dessous avec les badges.
                 titleLines
-                detailsText
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(Platform.isMac ? 1 : 2)
+                if showsDetails {
+                    detailsText
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(Platform.isMac ? 1 : 2)
+                }
             }
             Spacer(minLength: 0)
             #if os(macOS)
@@ -1189,8 +1200,9 @@ private struct RebuildStatusRow: View {
             }
             if job.isFinished {
                 button("Fermer", systemImage: "xmark.circle.fill", action: dismiss)
-            } else {
-                button("Annuler la compilation", systemImage: "stop.circle", action: cancel)
+            } else if !job.isGit || job.state == "queued" {
+                button(job.isGit ? "Annuler la demande" : "Annuler la compilation", systemImage: "stop.circle",
+                       action: cancel)
             }
         }
         .animation(.smooth, value: job)

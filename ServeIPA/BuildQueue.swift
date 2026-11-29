@@ -59,6 +59,8 @@ struct QueuedJob {
     /// Deux demandes de même clé désignent le même travail.
     let key: String
     let run: @MainActor (_ jobID: String) async -> Void
+    /// Faux tant qu'un prompt rClaude interdit ce travail : les suivants passent devant.
+    var isReady: @MainActor () -> Bool = { true }
 }
 
 // MARK: - File d'attente, annulation et historique
@@ -69,12 +71,13 @@ extension IPAStore {
 
     /// Vrai tant qu'un travail (local ou distant) occupe le Mac.
     var isBusy: Bool {
-        rebuildingBundleID != nil || isAddingProjects || isRunningMaintenance || isScanningProjects
+        rebuildingBundleID != nil || isAddingProjects || isRunningMaintenance || isScanningProjects || isRunningGitAction
     }
 
     /// Place une demande dans la file et retourne son identifiant ; celui de la demande identique déjà présente
     /// le cas échéant. Nil si elle ne peut pas être acceptée.
     func enqueue(app: String, platform: String, kind: String, key: String,
+                 isReady: @escaping @MainActor () -> Bool = { true },
                  run: @escaping @MainActor (_ jobID: String) async -> Void) -> String? {
         guard folderURL != nil, !isInstallingUpdate else { return nil }
         if let waiting = pendingJobs.first(where: { $0.key == key }) { return waiting.job.id }
@@ -82,22 +85,50 @@ extension IPAStore {
         guard pendingJobs.count < Self.maximumQueue else { return nil }
         let job = RebuildJob(id: UUID().uuidString, app: app, platform: platform, state: "queued",
                              step: String(localized: "En file d’attente"), error: nil, startedAt: Date(), kind: kind)
-        pendingJobs.append(QueuedJob(job: job, key: key, run: run))
+        pendingJobs.append(QueuedJob(job: job, key: key, run: run, isReady: isReady))
+        refreshWaitingSteps()
         publishJobs()
         processQueue()
         return job.id
+    }
+
+    /// Remet en file un travail déjà sorti de celle-ci, sous le même identifiant.
+    func requeue(_ queued: QueuedJob) {
+        pendingJobs.append(queued)
+        refreshWaitingSteps()
+        publishJobs()
+        processQueue()
+    }
+
+    /// Indique aux clients pourquoi un travail attend.
+    private func refreshWaitingSteps() {
+        var changed = false
+        for index in pendingJobs.indices {
+            let step = pendingJobs[index].isReady()
+                ? String(localized: "En file d’attente")
+                : String(localized: "En attente de la fin du prompt rClaude")
+            if pendingJobs[index].job.step != step {
+                pendingJobs[index].job.step = step
+                changed = true
+            }
+        }
+        if changed { publishJobs() }
     }
 
     private func processQueue() {
         guard queueTask == nil else { return }
         queueTask = Task {
             while !pendingJobs.isEmpty {
-                if isBusy || isInstallingUpdate {
+                refreshWaitingSteps()
+                // La mise à jour de ServeIPA le relance et viderait la file : elle attend d'y être seule.
+                let onlyUpdates = pendingJobs.allSatisfy { $0.job.kind == "update" }
+                guard !isBusy, !isInstallingUpdate,
+                      let index = pendingJobs.firstIndex(where: {
+                          ($0.job.kind != "update" || onlyUpdates) && $0.isReady()
+                      }) else {
                     try? await Task.sleep(for: .seconds(1))
                     continue
                 }
-                // La mise à jour de ServeIPA le relance et viderait la file : elle passe en dernier.
-                let index = pendingJobs.firstIndex { $0.job.kind != "update" } ?? 0
                 let next = pendingJobs.remove(at: index)
                 runningQueueKey = next.key
                 publishJobs()
@@ -119,7 +150,9 @@ extension IPAStore {
             record(job)
             return true
         }
-        guard let currentJob, currentJob.id == id, currentJob.state == "running", !isInstallingUpdate else { return false }
+        // Une action git commencée va à son terme.
+        guard let currentJob, currentJob.id == id, currentJob.state == "running", currentJob.kind != "git",
+              !isInstallingUpdate else { return false }
         cancelledJobID = id
         activeBuild?.cancel()
         updateJob { $0.step = String(localized: "Annulation…") }

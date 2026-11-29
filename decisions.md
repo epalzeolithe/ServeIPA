@@ -179,3 +179,11 @@
 - Boutons de ligne : `GlassEffectContainer` sur Mac ; le verre interactif y est remplacé par un gonflement au clic.
 - Fenêtre de 520 points de large au moins, ce qui permet des lignes à deux dispositions au lieu de trois imbriquées.
 - Regroupement des apps, noms normalisés, dates et tailles mémorisés.
+
+## 2026-11-29 — Commit et push mis en file
+
+- `POST /api/v1/git` avec `queue=1` répond 202 avec l'identifiant d'un job « git », exécuté à son tour par la file des autres demandes. Sans ce paramètre (anciens clients), comportement inchangé.
+- Pendant un prompt rClaude sur le projet, le job attend sa fin et les travaux suivants passent devant ; le menu git du client n'est plus grisé. Le commit prend les changements présents à son exécution.
+- En attente, il est annulable ; commencé, il va à son terme. La file reste en mémoire.
+- La mise à jour de ServeIPA attend d'être seule dans la file, pour ne pas la vider.
+- Une action git compte désormais comme occupation du Mac : aucune compilation ne démarre pendant elle.

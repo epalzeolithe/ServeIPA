@@ -109,7 +109,8 @@ extension ClientStore {
         let names = Set([app.name, app.displayName, identifier].map(Self.normalized)).subtracting([""])
         let platform = app.isMac ? "macOS" : "iOS"
         return ([rebuildJob].compactMap { $0 } + queuedJobs).contains { job in
-            guard !job.isFinished else { return false }
+            // Une action git en attente n'occupe pas encore la ligne.
+            guard !job.isFinished, !job.isGit || job.state == "running" else { return false }
             if job.isMaintenance {
                 let parts = job.step.components(separatedBy: " · ")
                 return parts.count > 1 && names.contains(Self.normalized(parts[1]))
@@ -282,7 +283,7 @@ extension ClientStore {
     private func announce(_ job: RebuildJob) {
         guard job.isFinished, ownedJobIDs.contains(job.id), !notifiedJobIDs.contains(job.id) else { return }
         notifiedJobIDs = Array((notifiedJobIDs + [job.id]).suffix(50))
-        if job.state == "succeeded" { ownBuiltApps.insert(job.app) }
+        if job.state == "succeeded", !job.isGit { ownBuiltApps.insert(job.app) }
         if job.state != "cancelled" {
             let title = job.state == "succeeded" ? "\(job.app) : terminé" : "\(job.app) : échec"
             ClientNotifications.shared.post(.jobs, id: job.id, title: title, body: job.detail)

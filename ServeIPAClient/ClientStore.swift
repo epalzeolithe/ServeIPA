@@ -475,10 +475,11 @@ final class ClientStore {
 
     // MARK: - Git
 
-    /// Apps dont le projet est en cours de commit sur le Mac.
+    /// Apps dont la demande de commit attend la réponse du Mac.
     var committingAppIDs: Set<String> = []
 
-    /// Demande au Mac d'indexer et de valider le projet de l'app, puis de pousser si `push`. Le résultat est affiché.
+    /// Demande au Mac d'indexer et de valider le projet de l'app, puis de pousser si `push`. La demande prend place
+    /// dans sa file et son résultat paraît dans le suivi ; un ancien serveur l'exécute aussitôt et répond à la fin.
     func commit(_ app: RemoteApp, message: String, push: Bool) async {
         let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
@@ -487,26 +488,27 @@ final class ClientStore {
         }
         guard committingAppIDs.insert(app.id).inserted else { return }
         defer { committingAppIDs.remove(app.id) }
-        // Un prompt a pu démarrer pendant la saisie du message.
-        await pollRebuild()
-        guard !isCompilationBlocked(app) else {
-            errorMessage = "rClaude exécute un prompt sur « \(app.name) » : commit et push indisponibles."
-            return
-        }
         do {
             let base = try ServerAddress.parse(address)
             var components = URLComponents(url: base.appending(path: "api/v1/git"), resolvingAgainstBaseURL: false)
             components?.queryItems = [URLQueryItem(name: "app", value: app.id),
                                       URLQueryItem(name: "message", value: message),
-                                      URLQueryItem(name: "push", value: push ? "1" : "0")]
+                                      URLQueryItem(name: "push", value: push ? "1" : "0"),
+                                      URLQueryItem(name: "queue", value: "1")]
             guard let url = components?.url else { throw ClientError.invalidAddress }
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = "POST"
-            // Le Mac répond une fois git terminé.
+            // Un ancien serveur répond une fois git terminé.
             urlRequest.timeoutInterval = 300
             let (data, response) = try await session.data(for: urlRequest)
-            struct Answer: Decodable { let message: String?; let error: String? }
+            struct Answer: Decodable { let id: String?; let message: String?; let error: String? }
             let answer = try? JSONDecoder().decode(Answer.self, from: data)
+            if let jobID = answer?.id, (response as? HTTPURLResponse)?.statusCode == 202 {
+                try check(response)
+                track(jobID)
+                await pollRebuild()
+                return
+            }
             if let text = answer?.message ?? answer?.error, (response as? HTTPURLResponse)?.statusCode != 404,
                (response as? HTTPURLResponse)?.statusCode != 405 {
                 errorMessage = "\(app.name) : \(text)"
