@@ -1122,12 +1122,12 @@ final class IPAStore {
         }
         if !install.postponed.isEmpty {
             let names = install.postponed.map(\.name).formatted()
-            remaining.append(String(localized: "Ouvertes ou occupées, installées dès leur fermeture : \(names)."))
+            remaining.append(String(localized: "Ouvertes ou occupées sur le Mac serveur, installées dès leur fermeture : \(names)."))
         }
         remaining += git.unfinished
         if rebuild { remaining += await stillOutdated(in: compileScope, excluding: compilation) }
 
-        var summary = String(localized: "\(compilation.compiled) recompilée(s), \(max(0, oldBefore + compilation.compiled - oldBuildCount)) ancienne(s) version(s) supprimée(s), \(install.installed) copiée(s) dans /Applications.")
+        var summary = String(localized: "\(compilation.compiled) recompilée(s), \(max(0, oldBefore + compilation.compiled - oldBuildCount)) ancienne(s) version(s) supprimée(s), \(install.installed) copiée(s) dans /Applications du Mac serveur.")
         if let gitSummary = git.summary { summary += " " + gitSummary }
 
         // ServeIPA en tout dernier : sa mise à jour passe par la file, une fois ce bilan enregistré.
@@ -1234,7 +1234,7 @@ final class IPAStore {
             lines.append(String(localized: "Toujours à recompiler après un prompt rClaude : \(names(of: waiting.prompts).formatted())."))
         }
         if !waiting.installs.isEmpty {
-            lines.append(String(localized: "Toujours à installer : \(names(of: waiting.installs).formatted())."))
+            lines.append(String(localized: "Toujours à installer sur le Mac serveur : \(names(of: waiting.installs).formatted())."))
         }
         return lines
     }

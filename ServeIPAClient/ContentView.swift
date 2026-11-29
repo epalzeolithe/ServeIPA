@@ -523,7 +523,7 @@ struct ContentView: View {
                     Button("Baguette magique sur le Mac", systemImage: "wand.and.stars") {
                         showsServerMaintenance = true
                     }
-                    .help("Recompiler sur le Mac les apps dont le projet est plus récent, nettoyer les anciennes versions, copier les releases dans /Applications, puis commiter et pousser les projets")
+                    .help("Recompiler sur le Mac les apps dont le projet est plus récent, nettoyer les anciennes versions, mettre à jour les apps dans /Applications du Mac serveur, puis commiter et pousser les projets")
                     .disabled(!store.isConnected)
                 }
                 ToolbarItem(placement: .primaryAction) {
@@ -540,11 +540,11 @@ struct ContentView: View {
                     Task { await store.runServerMaintenance() }
                 }
             } message: {
-                let server = "Le Mac recompile les apps dont le projet est plus récent que leur release, ne garde que le build le plus récent de chaque app (les autres sont supprimés définitivement) copie les releases macOS dans son dossier /Applications, puis ajoute tous les fichiers modifiés ou nouveaux de chaque projet à un commit et le pousse vers son dépôt distant."
+                let server = "Sur le Mac serveur : recompilation des apps dépassées, suppression définitive des anciennes versions, mise à jour de ses apps macOS dans /Applications, puis commit de tous les fichiers modifiés ou nouveaux de chaque projet et push."
                 #if os(macOS)
                 Text("L’installation sur ce Mac sera faite après la compilation : les apps installées ici seront mises à jour, et celles qui sont ouvertes seront quittées puis relancées.\n\n\(server)")
                 #else
-                Text(server)
+                Text("\(server)\n\nRien n’est installé sur cet appareil : la liste des apps à installer s’affiche ensuite.")
                 #endif
             }
             #if os(macOS)
