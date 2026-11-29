@@ -33,38 +33,6 @@ struct ContentView: View {
     }
 
     #if os(macOS)
-    /// Cartes d'état en bas de la fenêtre : compilation sur le Mac serveur et installation locale.
-    @ViewBuilder
-    private var statusCards: some View {
-        VStack(spacing: 8) {
-            if !store.visibleJobs.isEmpty {
-                // Au-delà de trois jobs, la liste défile.
-                ScrollView {
-                    VStack(spacing: 10) {
-                        ForEach(store.visibleJobs) { jobRow($0) }
-                    }
-                }
-                .frame(height: min(CGFloat(store.visibleJobs.count), 3) * 52)
-            }
-            if let message = store.downloadMessage {
-                let working = store.isInstalling
-                StatusCard(
-                    state: working ? .working
-                        : store.downloadedFile != nil || store.successMessage == message ? .success : .failure,
-                    title: store.updateBatch.map { "Mise à jour \($0.index + 1) sur \($0.total)" }
-                        ?? (working ? "Installation" : "Installation terminée"),
-                    detail: message,
-                    badge: nil,
-                    dismiss: working ? nil : { store.downloadMessage = nil }
-                )
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, store.visibleJobs.isEmpty && store.downloadMessage == nil ? 0 : 10)
-        .animation(.smooth, value: store.visibleJobs)
-        .animation(.smooth, value: store.downloadMessage)
-    }
-
     /// Barre de statut : versions du client et du serveur.
     private var versionBar: some View {
         HStack(spacing: 4) {
@@ -384,13 +352,11 @@ struct ContentView: View {
                         }
                     }
                 }
-                #if !os(macOS)
                 if !store.visibleJobs.isEmpty {
                     Section("Compilations sur \(store.serverMacName)") {
                         ForEach(store.visibleJobs) { jobRow($0) }
                     }
                 }
-                #endif
                 if let pending = store.pending {
                     Section {
                         HStack(spacing: 10) {
@@ -418,7 +384,22 @@ struct ContentView: View {
                         }
                     }
                 }
-                #if !os(macOS)
+                #if os(macOS)
+                if let message = store.downloadMessage {
+                    let working = store.isInstalling
+                    Section {
+                        StatusCard(
+                            state: working ? .working
+                                : store.downloadedFile != nil || store.successMessage == message ? .success : .failure,
+                            title: store.updateBatch.map { "Mise à jour \($0.index + 1) sur \($0.total)" }
+                                ?? (working ? "Installation" : "Installation terminée"),
+                            detail: message,
+                            badge: nil,
+                            dismiss: working ? nil : { store.downloadMessage = nil }
+                        )
+                    }
+                }
+                #else
                 if let message = store.downloadMessage {
                     Section {
                         HStack(spacing: 10) {
@@ -455,7 +436,6 @@ struct ContentView: View {
             #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
-                    statusCards
                     Divider()
                     versionBar
                 }
@@ -662,6 +642,9 @@ private struct AppRow: View {
         #endif
     }
 
+    /// iPhone en portrait : numéros en petits caractères sur une seule ligne, « Nouveau » réduit à une pastille.
+    private var isCompact: Bool { !showsDetails }
+
     private var showsLaunch: Bool { isLatest && (Platform.isMac || isPresent) }
 
     /// La version installée est celle du serveur : coche verte.
@@ -684,6 +667,9 @@ private struct AppRow: View {
         HStack(spacing: 10) {
             if isLatest {
                 AppIconView(url: iconURL)
+                    .overlay(alignment: .topTrailing) {
+                        if isCompact && showsNewBadge { newDot }
+                    }
             } else {
                 Color.clear.frame(width: 36, height: 1)
             }
@@ -798,6 +784,42 @@ private struct AppRow: View {
             }
         }
         #else
+        if isCompact {
+            compactLines
+        } else {
+            wideLines
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    /// iPhone en portrait : le nom, puis tous les numéros sur une ligne, resserrés encore si la largeur manque.
+    private var compactLines: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if isLatest {
+                Text(app.name)
+                    .font(.headline)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ViewThatFits(in: .horizontal) {
+                compactVersions(font: .caption, spacing: 7)
+                compactVersions(font: .caption2, spacing: 4)
+            }
+        }
+    }
+
+    private func compactVersions(font: Font, spacing: CGFloat) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: spacing) {
+            versionNumbers(font: font)
+            activityItems
+        }
+        .lineLimit(1)
+    }
+
+    /// iPhone en paysage et iPad : une seule ligne si tout tient ; sinon les badges passent dessous.
+    private var wideLines: some View {
         ViewThatFits(in: .horizontal) {
             singleLine
             VStack(alignment: .leading, spacing: 3) {
@@ -806,26 +828,23 @@ private struct AppRow: View {
                     HStack(spacing: 6) { badgeItems }
                 }
             }
+            // En dernier recours (iPad étroit) : le nom occupe seul la largeur, les numéros passent dessous.
             VStack(alignment: .leading, spacing: 3) {
-                if isLatest {
-                    Text(app.name)
-                        .font(.headline)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.85)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems; badgeItems }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems }
-                        if hasBadges {
-                            HStack(spacing: 6) { badgeItems }
-                        }
-                    }
-                }
+                if isLatest { Text(app.name).font(.headline).lineLimit(2) }
+                HStack(alignment: .firstTextBaseline, spacing: 6) { versionItems; badgeItems }
             }
         }
-        #endif
+    }
+    #endif
+
+    /// Équivalent compact du badge « Nouveau » : une pastille au coin de l'icône, qui ne prend aucune largeur.
+    private var newDot: some View {
+        Circle()
+            .fill(.tint)
+            .stroke(.background, lineWidth: 2)
+            .frame(width: 11, height: 11)
+            .offset(x: 4, y: -4)
+            .accessibilityLabel("Version plus récente disponible")
     }
 
     private var singleLine: some View {
@@ -858,38 +877,35 @@ private struct AppRow: View {
     }
 
     /// Les numéros côte à côte, dans l'ordre : installé, disponible sur le serveur, projet à compiler.
-    /// Ils s'empilent quand la largeur manque.
     /// La roue d'activité puis l'indicateur de prompt les suivent sur la même ligne, quelle que soit la largeur.
     private var versionItems: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            #if os(macOS)
-            HStack(alignment: .firstTextBaseline, spacing: 10) { versionNumbers }
-            #else
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) { versionNumbers }
-                VStack(alignment: .leading, spacing: 2) { versionNumbers }
-            }
-            #endif
-            if isWorking {
-                ActivityBadge()
-                    .help("Compilation ou téléchargement en cours")
-                    .accessibilityLabel("Compilation ou téléchargement en cours")
-            }
-            promptIndicator
+            HStack(alignment: .firstTextBaseline, spacing: 10) { versionNumbers(font: .subheadline) }
+            activityItems
         }
         .layoutPriority(1)
     }
 
     @ViewBuilder
-    private var versionNumbers: some View {
+    private var activityItems: some View {
+        if isWorking {
+            ActivityBadge()
+                .help("Compilation ou téléchargement en cours")
+                .accessibilityLabel("Compilation ou téléchargement en cours")
+        }
+        promptIndicator
+    }
+
+    @ViewBuilder
+    private func versionNumbers(font: Font) -> some View {
         if let installed {
-            number(installed.build,
+            number(installed.build, font: font,
                    symbol: Platform.isMac ? "desktopcomputer" : "iphone", color: .secondary,
                    label: Platform.isMac ? "Version installée" : "Dernière version installée via ServeIPA")
         }
         HStack(spacing: 4) {
             // Les builds précédents d'un groupe n'ont que leur numéro, sans icône.
-            number(app.build, symbol: isLatest ? "server.rack" : nil,
+            number(app.build, font: font, symbol: isLatest ? "server.rack" : nil,
                    color: isNewer ? .accentColor : .secondary, label: "Version disponible sur le serveur")
             if isLatest && isInstalledRelease {
                 Image(systemName: "checkmark.circle.fill")
@@ -906,17 +922,17 @@ private struct AppRow: View {
             }
         }
         if let projectBuild {
-            number("\(projectBuild)", symbol: "hammer", color: .orange,
+            number("\(projectBuild)", font: font, symbol: "hammer", color: .orange,
                    label: "Build du projet Xcode, à compiler sur le Mac serveur")
         }
     }
 
-    private func number(_ text: String, symbol: String?, color: Color, label: String) -> some View {
+    private func number(_ text: String, font: Font, symbol: String?, color: Color, label: String) -> some View {
         HStack(spacing: 3) {
             if let symbol {
                 Image(systemName: symbol).font(.caption2)
             }
-            Text(text).font(.subheadline.monospacedDigit())
+            Text(text).font(font.monospacedDigit())
         }
         .foregroundStyle(color)
         .lineLimit(1)
@@ -1544,7 +1560,7 @@ private extension Image {
 }
 
 #if os(macOS)
-/// Carte d'état affichée en bas de la fenêtre : étape en cours, succès ou échec.
+/// Carte d'état de l'installation, au-dessus de la liste des apps : étape en cours, succès ou échec.
 private struct StatusCard: View {
     enum State { case working, success, failure }
 
@@ -1597,9 +1613,7 @@ private struct StatusCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.separator)
         }
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
         .animation(.smooth, value: detail)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 #endif

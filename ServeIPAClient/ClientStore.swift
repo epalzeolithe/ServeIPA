@@ -598,16 +598,22 @@ final class ClientStore {
             app = fresh
         }
 
-        // L'installation OTA doit être confiée à iOS au premier plan.
-        while !Platform.isActive {
+        #if os(macOS)
+        // Mac : l'installation n'attend pas que ce client soit au premier plan, mais la fin d'une autre installation.
+        while isInstalling {
+            linkMessage = "En attente de la fin d’une autre installation…"
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
         }
-        #if os(macOS)
-        // Mac : l'app installée est lancée, après avoir quitté son ancienne instance.
+        // L'app installée est lancée, après avoir quitté son ancienne instance.
         linkMessage = "Installation de \(app.name)…"
         await installMac(app, launches: true)
         linkMessage = nil
         #else
+        // L'installation OTA doit être confiée à iOS au premier plan.
+        while !Platform.isActive {
+            linkMessage = "Revenez sur ServeIPA pour installer \(app.name)."
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+        }
         linkMessage = nil
         await install(app)
         #endif

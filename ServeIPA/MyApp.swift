@@ -18,7 +18,7 @@ struct ServeIPAApp: App {
     private var store: IPAStore { appDelegate.store }
 
     var body: some Scene {
-        WindowGroup("ServeIPA", id: "main") {
+        WindowGroup("ServeIPA Serveur", id: "main") {
             ContentView(store: store)
         }
         .defaultSize(width: 820, height: 560)

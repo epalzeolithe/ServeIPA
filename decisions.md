@@ -187,3 +187,15 @@
 - En attente, il est annulable ; commencé, il va à son terme. La file reste en mémoire.
 - La mise à jour de ServeIPA attend d'être seule dans la file, pour ne pas la vider.
 - Une action git compte désormais comme occupation du Mac : aucune compilation ne démarre pendant elle.
+
+## 2026-11-29 — Messages du client Mac en haut
+
+- Compilations et état d'installation sont des sections de la liste, au-dessus des applications, dans le même ordre que sur iPad. En bas de fenêtre, il ne reste que la barre des versions.
+
+## 2026-11-29 — Lignes compactes sur iPhone en portrait
+
+- Les numéros de build tiennent sur une seule ligne sous le nom, en petits caractères (encore réduits si la largeur manque). Le badge « Nouveau » y devient une pastille au coin de l'icône. iPad, paysage et Mac gardent le badge en texte.
+
+## 2026-11-29 — Installation par lien sur Mac sans premier plan
+
+- Après un lien `serveipa://`, le client Mac installe dès que le build est prêt, même en arrière-plan (seule une autre installation le fait attendre). iPhone et iPad attendent toujours le premier plan et le disent dans le message.
