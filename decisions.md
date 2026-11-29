@@ -208,3 +208,7 @@
 
 - Après la baguette magique lancée depuis le client Mac, celui-ci attend sa fin puis met à jour ses apps installées qui ont une release plus récente (les apps absentes ne sont pas ajoutées). Un échec partiel n’empêche pas l’installation ; une annulation n’installe rien.
 - L’attente est en mémoire : si le client quitte avant la fin, rien n’est installé. iPhone et iPad ne changent pas.
+
+## 2026-11-29 — Nom du serveur dans le titre du client
+
+- Le nom du Mac serveur (par exemple « Lucifer ») s’affiche sous « ServeIPA Client » quand le serveur est accessible. Rien n’est affiché si le nom n’est pas connu.

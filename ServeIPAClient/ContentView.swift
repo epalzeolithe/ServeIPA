@@ -142,13 +142,22 @@ struct ContentView: View {
     }
     #endif
 
-    /// Nom de l'app, suivi d'un bouclier vert quand le serveur est accessible.
+    /// Nom de l'app, suivi d'un bouclier vert quand le serveur est accessible, avec le nom du Mac serveur dessous.
     private var titleWithShield: some View {
         HStack(spacing: 6) {
-            Text("ServeIPA Client")
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            VStack(alignment: Platform.isMac ? .leading : .center, spacing: 0) {
+                Text("ServeIPA Client")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if store.isConnected, let name = store.knownServerMacName {
+                    Text(name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .accessibilityLabel("Serveur : \(name)")
+                }
+            }
             if store.isConnected { ConnectionShield(store: store) }
         }
     }
@@ -489,7 +498,8 @@ struct ContentView: View {
             .sheet(item: $logJob) { BuildLogSheet(store: store, job: $0) }
             .confirmationDialog("Lancer la baguette magique sur le Mac ?", isPresented: $showsServerMaintenance,
                                 titleVisibility: .visible) {
-                Button("Recompiler, nettoyer, commit et push") {
+                Button(Platform.isMac ? "Recompiler, nettoyer, commit, push puis installer"
+                       : "Recompiler, nettoyer, commit et push") {
                     Task { await store.runServerMaintenance() }
                 }
             } message: {

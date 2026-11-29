@@ -56,6 +56,11 @@ final class ClientStore {
     var serverComputerName: String?
     /// Nom à afficher pour le Mac serveur, ou « le Mac » s'il n'est pas connu.
     var serverMacName: String { Self.macName(computerName: serverComputerName, hostName: serverHostName) }
+    /// Même nom, nil s'il n'est pas connu.
+    var knownServerMacName: String? {
+        let name = serverMacName
+        return name == Self.macName(computerName: nil, hostName: nil) ? nil : name
+    }
 
     nonisolated static func macName(computerName: String?, hostName: String?) -> String {
         if let computerName, !computerName.isEmpty { return computerName }
