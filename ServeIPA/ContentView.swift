@@ -23,6 +23,37 @@ struct ContentView: View {
         store.builds.filter { $0.platform == platform }.count
     }
 
+    /// Compilation en cours, échec et résultat d'installation, en cartes au-dessus de la liste.
+    private var messageCards: some View {
+        VStack(spacing: 8) {
+            if let bundleID = store.rebuildingBundleID {
+                let build = store.builds.first { $0.bundleIdentifier == bundleID && $0.platform == platform }
+                    ?? store.builds.first { $0.bundleIdentifier == bundleID }
+                StatusCard(state: .working,
+                           title: "Recompilation de \(build?.name ?? bundleID)",
+                           detail: store.rebuildStatus ?? "Préparation…",
+                           badge: (build?.platform ?? platform).rawValue)
+            }
+            if let message = store.rebuildError {
+                StatusCard(state: .failure, title: "Recompilation impossible", detail: message,
+                           dismiss: { store.rebuildError = nil })
+            }
+            if let message = store.installMessage {
+                StatusCard(state: .info, title: "Installation dans /Applications", detail: message,
+                           dismiss: { store.installMessage = nil })
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, hasMessages ? 8 : 0)
+        .animation(.smooth, value: store.rebuildingBundleID)
+        .animation(.smooth, value: store.rebuildError)
+        .animation(.smooth, value: store.installMessage)
+    }
+
+    private var hasMessages: Bool {
+        store.rebuildingBundleID != nil || store.rebuildError != nil || store.installMessage != nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ServerHeader(
@@ -43,6 +74,7 @@ struct ContentView: View {
             .labelsHidden()
             .padding(.horizontal)
             .padding(.vertical, 8)
+            messageCards
             BuildList(
                 builds: visibleBuilds,
                 platform: platform,
@@ -53,7 +85,6 @@ struct ContentView: View {
                 activePromptProjects: store.activePromptProjects,
                 installRevision: store.installRevision,
                 rebuildingBundleID: store.rebuildingBundleID,
-                rebuildStatus: store.rebuildStatus,
                 rebuildAction: { build in Task { await store.rebuild(build) } },
                 installAction: { build in Task { await store.installInApplications(build) } },
                 deleteAction: { buildToDelete = $0 },
@@ -100,22 +131,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showsProjectScan) {
             ProjectScanView(store: store)
-        }
-        .alert("Recompilation impossible", isPresented: Binding(
-            get: { store.rebuildError != nil },
-            set: { if !$0 { store.rebuildError = nil } }
-        )) {
-            Button("OK") { store.rebuildError = nil }
-        } message: {
-            Text(store.rebuildError ?? "")
-        }
-        .alert("Installation dans /Applications", isPresented: Binding(
-            get: { store.installMessage != nil },
-            set: { if !$0 { store.installMessage = nil } }
-        )) {
-            Button("OK") { store.installMessage = nil }
-        } message: {
-            Text(store.installMessage ?? "")
         }
         .confirmationDialog(
             store.outdatedBuilds.isEmpty && store.oldBuildCount == 0
@@ -260,7 +275,6 @@ private struct BuildList: View {
     let activePromptProjects: [String]
     let installRevision: Int
     let rebuildingBundleID: String?
-    let rebuildStatus: String?
     let rebuildAction: (IPABuild) -> Void
     let installAction: (IPABuild) -> Void
     let deleteAction: (IPABuild) -> Void
@@ -349,16 +363,6 @@ private struct BuildList: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
-                    if let bundleID = rebuildingBundleID {
-                        RebuildProgressCard(
-                            appName: builds.first { $0.bundleIdentifier == bundleID }?.name ?? bundleID,
-                            platform: platform,
-                            status: rebuildStatus
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
                     Divider()
                     HStack(spacing: 4) {
                         Text("\(groups.count) apps")
@@ -394,37 +398,58 @@ private struct BuildList: View {
                     .padding(.vertical, 8)
                 }
                 .background(.bar)
-                .animation(.smooth, value: rebuildingBundleID)
             }
         }
     }
 }
 
-/// Carte de progression d'une recompilation : app, plateforme et étape en cours.
-private struct RebuildProgressCard: View {
-    let appName: String
-    let platform: IPABuild.Platform
-    let status: String?
+/// Carte d'état au-dessus de la liste des apps : étape en cours, échec ou résultat.
+private struct StatusCard: View {
+    enum State { case working, failure, info }
+
+    let state: State
+    let title: String
+    let detail: String
+    var badge: String?
+    var dismiss: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.small)
+            switch state {
+            case .working:
+                ProgressView().controlSize(.small)
+            case .failure:
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.title3)
+            case .info:
+                Image(systemName: "info.circle.fill").foregroundStyle(.tint).font(.title3)
+            }
             VStack(alignment: .leading, spacing: 1) {
-                Text("Recompilation de \(appName)")
+                Text(title)
                     .font(.subheadline.weight(.semibold))
-                Text(status ?? "Préparation…")
+                Text(detail)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(state == .failure ? Color.red : Color.secondary)
+                    .lineLimit(6)
+                    .textSelection(.enabled)
                     .contentTransition(.opacity)
+                    // Le texte complet reste lisible au survol s'il est tronqué.
+                    .help(detail)
             }
             Spacer(minLength: 0)
-            Text(platform.rawValue)
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(.tint.opacity(0.15), in: .capsule)
-                .foregroundStyle(.tint)
+            if let badge {
+                Text(badge)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.tint.opacity(0.15), in: .capsule)
+                    .foregroundStyle(.tint)
+            }
+            if let dismiss {
+                Button("Fermer", systemImage: "xmark.circle.fill", action: dismiss)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -433,8 +458,7 @@ private struct RebuildProgressCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.separator)
         }
-        .animation(.smooth, value: status)
-        .accessibilityElement(children: .combine)
+        .animation(.smooth, value: detail)
     }
 }
 

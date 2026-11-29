@@ -493,7 +493,12 @@ struct ContentView: View {
                     Task { await store.runServerMaintenance() }
                 }
             } message: {
-                Text("Le Mac recompile les apps dont le projet est plus récent que leur release, ne garde que le build le plus récent de chaque app (les autres sont supprimés définitivement) copie les releases macOS dans son dossier /Applications, puis ajoute tous les fichiers modifiés ou nouveaux de chaque projet à un commit et le pousse vers son dépôt distant.")
+                let server = "Le Mac recompile les apps dont le projet est plus récent que leur release, ne garde que le build le plus récent de chaque app (les autres sont supprimés définitivement) copie les releases macOS dans son dossier /Applications, puis ajoute tous les fichiers modifiés ou nouveaux de chaque projet à un commit et le pousse vers son dépôt distant."
+                #if os(macOS)
+                Text("\(server) Les apps installées sur ce Mac sont ensuite mises à jour : celles qui sont ouvertes sont quittées puis relancées.")
+                #else
+                Text(server)
+                #endif
             }
             #if os(macOS)
             .confirmationDialog("Mettre à jour les apps installées ?", isPresented: $showsUpdateAll,

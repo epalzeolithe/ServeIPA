@@ -121,6 +121,8 @@ final class ClientStore {
     var requestedProjects: [String: String] = [:]
     /// Apps (identifiants de bundle) dont l'installation demandée attend la fin d'une compilation.
     private var compilingInstalls: Set<String> = []
+    /// Baguettes magiques dont la fin est attendue pour mettre à jour les apps installées ici.
+    var followedMaintenances: Set<String> = []
     private var downloadTask: Task<Void, Never>?
     /// Moment où le Mac a fini de transmettre l'IPA, pour fermer le suivi automatiquement (iOS).
     private var transferCompletedAt: Date?
@@ -714,15 +716,19 @@ final class ClientStore {
 
     /// Lance la baguette magique sur le Mac : recompile les apps dont le projet est plus récent,
     /// supprime les anciennes versions, copie les releases macOS dans /Applications du Mac, puis commite et pousse
-    /// les projets.
+    /// les projets. Sur Mac, les apps installées ici sont ensuite mises à jour.
     func runServerMaintenance() async {
         do {
             let base = try ServerAddress.parse(address)
             let url = base.appending(path: "api/v1/maintenance").appending(queryItems: [URLQueryItem(name: "git", value: "1")])
             let data = try await request(url, method: "POST")
             struct Started: Decodable { let id: String }
-            track(try JSONDecoder().decode(Started.self, from: data).id)
+            let jobID = try JSONDecoder().decode(Started.self, from: data).id
+            track(jobID)
             await pollRebuild()
+            #if os(macOS)
+            await updateInstalledApps(afterMaintenance: jobID)
+            #endif
         } catch ClientError.http(409) {
             errorMessage = "Une compilation est déjà en cours sur le Mac."
         } catch ClientError.http(let code) where code == 404 || code == 405 || code == 503 {

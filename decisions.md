@@ -199,3 +199,12 @@
 ## 2026-11-29 — Installation par lien sur Mac sans premier plan
 
 - Après un lien `serveipa://`, le client Mac installe dès que le build est prêt, même en arrière-plan (seule une autre installation le fait attendre). iPhone et iPad attendent toujours le premier plan et le disent dans le message.
+
+## 2026-11-29 — Messages du serveur en cartes en haut
+
+- Compilation en cours, échec de compilation et résultat d’installation sont des cartes au-dessus de la liste, comme sur le client, à la place de la carte du bas et des alertes. Les cartes terminées se ferment à la main. En bas de fenêtre, il ne reste que la barre des actions et de la version.
+
+## 2026-11-29 — La baguette magique du client Mac installe
+
+- Après la baguette magique lancée depuis le client Mac, celui-ci attend sa fin puis met à jour ses apps installées qui ont une release plus récente (les apps absentes ne sont pas ajoutées). Un échec partiel n’empêche pas l’installation ; une annulation n’installe rien.
+- L’attente est en mémoire : si le client quitte avant la fin, rien n’est installé. iPhone et iPad ne changent pas.

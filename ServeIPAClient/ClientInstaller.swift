@@ -242,6 +242,34 @@ extension ClientStore {
         if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
     }
 
+    /// Attend la fin de la baguette magique sur le Mac serveur, puis met à jour les apps installées ici. Un échec
+    /// partiel n'empêche pas d'installer les releases obtenues ; après une annulation, rien n'est installé.
+    func updateInstalledApps(afterMaintenance jobID: String) async {
+        // Le serveur rend le même identifiant pour une demande déjà en file.
+        guard followedMaintenances.insert(jobID).inserted else { return }
+        defer { followedMaintenances.remove(jobID) }
+        var missing = 0
+        while true {
+            if let job = job(jobID) {
+                if job.state == "cancelled" { return }
+                if job.isFinished { break }
+                missing = 0
+            } else {
+                // Environ 5 minutes sans nouvelles : serveur changé ou redémarré sans garder ce travail.
+                missing += 1
+                if missing >= 150 { return }
+            }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await pollRebuild()
+        }
+        await refreshNow()
+        // Une installation à la fois.
+        while isInstalling {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+        }
+        await updateInstalledApps()
+    }
+
     /// Fait compiler par le Mac serveur les projets plus avancés que les apps installées, attend leurs releases,
     /// puis met à jour toutes les apps installées.
     func compileThenUpdate() async {
