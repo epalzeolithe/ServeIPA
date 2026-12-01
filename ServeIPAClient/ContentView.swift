@@ -19,7 +19,6 @@ struct ContentView: View {
     @State private var showsPendingCommit = false
     @State private var showsAddProject = false
     @State private var logJob: RebuildJob?
-    @State private var appToInstall: RemoteApp?
     @State private var appToDelete: RemoteApp?
     @State private var gitRequest: (app: RemoteApp, push: Bool)?
     @State private var commitMessage = ""
@@ -62,14 +61,10 @@ struct ContentView: View {
         }
     }
 
-    /// iPhone et iPad : l'installation part aussitôt (iOS demande lui-même confirmation). Mac : confirmation,
-    /// car l'app ouverte est quittée puis remplacée.
+    /// L'installation part aussitôt : iOS demande lui-même confirmation ; sur Mac, l'app ouverte est quittée,
+    /// remplacée puis relancée sans question.
     private func requestInstall(_ app: RemoteApp) {
-        #if os(macOS)
-        appToInstall = app
-        #else
         Task { await store.installCompilingIfNeeded(app) }
-        #endif
     }
 
     /// Vrai pendant l'installation de cette release du client.
@@ -577,19 +572,6 @@ struct ContentView: View {
                 Text("\(request.name) n’a pas quitté. La forcer fait perdre le travail non enregistré. Avec « Plus tard », rien n’est modifié.")
             }
             #endif
-            .confirmationDialog("Installer cette app ?", isPresented: Binding(
-                get: { appToInstall != nil }, set: { if !$0 { appToInstall = nil } }
-            ), titleVisibility: .visible, presenting: appToInstall) { app in
-                Button("Installer \(app.name)") {
-                    appToInstall = nil
-                    Task { await store.installCompilingIfNeeded(app) }
-                }
-            } message: { app in
-                let build = store.compilesBeforeInstalling(app)
-                    ? "Le projet (build \(app.projectBuild ?? 0)) est plus récent que la release (build \(app.build)) : il sera d’abord compilé sur le Mac serveur."
-                    : "Build \(app.build)."
-                Text("\(build) L’app sera installée dans Applications et remplacera la version présente. Si elle est ouverte, elle sera quittée avant l’installation puis relancée.")
-            }
             .alert(gitRequest?.push == true ? "Stage, commit et push" : "Stage et commit", isPresented: Binding(
                 get: { gitRequest != nil }, set: { if !$0 { gitRequest = nil } }
             ), presenting: gitRequest) { request in
@@ -765,11 +747,9 @@ private struct AppRow: View {
                         Button("Afficher dans le Finder", systemImage: "folder", action: reveal)
                     }
                 }
-                // Dans le menu seulement quand le bouton Compiler n’est pas déjà affiché sur la ligne (iPhone).
-                if !showsAllButtons {
-                    Button("Recompiler sur le Mac", systemImage: "hammer", action: rebuild)
-                        .disabled(rebuildDisabled)
-                }
+                // Toujours proposé : permet de forcer une compilation quand le bouton de la ligne est grisé.
+                Button("Forcer la recompilation", systemImage: "hammer", action: rebuild)
+                    .disabled(rebuildDisabled)
                 // Le projet est commun à tous les builds : proposé sur la ligne principale seulement.
                 if isLatest {
                     Section("Git") {
@@ -801,9 +781,12 @@ private struct AppRow: View {
         if showsAllButtons {
             Button("Compiler sur le Mac serveur", systemImage: "hammer.fill", action: rebuild)
                 .modifier(RowActionButton(tint: .orange))
-                .disabled(rebuildDisabled)
+                // Grisé tant que le projet n'est pas plus récent que la release (`projectBuild` absent).
+                .disabled(rebuildDisabled || projectBuild == nil)
                 .help(rebuildDisabled && (isRunningPrompt || isUpdateBlocked)
-                      ? "Prompt rClaude en cours : compilation indisponible" : "Compiler sur le Mac serveur")
+                      ? "Prompt rClaude en cours : compilation indisponible"
+                      : projectBuild == nil ? "Pas de version plus récente du projet (recompilation possible par le menu …)"
+                      : "Compiler sur le Mac serveur")
         }
         Button(Platform.isMac ? "Installer dans Applications" : "Installer",
                systemImage: "arrow.down", action: install)

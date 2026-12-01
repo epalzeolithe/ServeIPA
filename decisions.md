@@ -238,3 +238,12 @@
 ## 2026-11-29 — `serveipa://` seul ouvre le client
 
 - Un lien sans commande (`serveipa://`, ouvert par « Lancer l’app » de rClaude) ouvre le client sans erreur et sans rien installer. Les autres liens non reconnus affichent toujours l’erreur.
+
+## 2026-11-30 — Installation sans confirmation sur Mac
+
+- Le bouton Installer du client Mac installe aussitôt dans Applications, sans dialogue. Une app qui refuse de quitter n’est toujours forcée qu’avec accord ; la mise à jour groupée et la baguette magique gardent leur confirmation.
+
+## 2026-11-30 — Bouton Compiler grisé sans nouvelle version
+
+- Sur les clients, le bouton Compiler d’une ligne n’est actif que si le projet est plus récent que la release (`projectBuild`). Les anciennes versions l’ont donc grisé.
+- « Forcer la recompilation » reste dans le menu « … » de chaque ligne, sur tous les appareils, pour forcer une compilation.
