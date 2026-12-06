@@ -68,8 +68,16 @@ enum XcodeProjectScanner {
                            platforms: platforms, problem: problem)
         }
 
-        let schemes = ((try? IPARebuilder.listSchemes(project: project)) ?? [])
+        var schemes = ((try? IPARebuilder.listSchemes(project: project)) ?? [])
             .filter { !$0.hasSuffix("Tests") && !$0.hasSuffix("UITests") }
+        // Un projet généré (CMake…) a un scheme par cible (plus de 100) : un appel à xcodebuild par scheme prendrait des
+        // minutes. Un seul appel sur toutes les cibles désigne les apps ; on ne lit alors que les schemes du même nom.
+        if schemes.count > 3 {
+            let appTargets = Set(buildSettings(project: project, scheme: nil)
+                .filter { $0["WRAPPER_EXTENSION"] == "app" }.compactMap { $0["TARGET_NAME"] })
+            let matching = schemes.filter { appTargets.contains($0) }
+            if !matching.isEmpty { schemes = matching }
+        }
         guard !schemes.isEmpty else {
             return [result(problem: String(localized: "Aucun scheme partagé"))]
         }
@@ -92,11 +100,14 @@ enum XcodeProjectScanner {
         return found.isEmpty ? [result(scheme: schemes.first, problem: String(localized: "Aucune cible d’application"))] : found
     }
 
-    nonisolated private static func buildSettings(project: URL, scheme: String) -> [[String: String]] {
+    /// Réglages de chaque cible du scheme, ou de toutes les cibles du projet sans scheme.
+    nonisolated private static func buildSettings(project: URL, scheme: String?) -> [[String: String]] {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
-        process.arguments = ["-showBuildSettings", "-json", "-project", project.path, "-scheme", scheme, "-configuration", "Release"]
+        var arguments = ["-showBuildSettings", "-json", "-project", project.path, "-configuration", "Release"]
+        arguments += scheme.map { ["-scheme", $0] } ?? ["-alltargets"]
+        process.arguments = arguments
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return [] }

@@ -499,6 +499,18 @@ struct ContentView: View {
                     .help("Télécharger et installer toutes les versions plus récentes du serveur")
                     .disabled((store.outdatedInstalledApps.isEmpty && store.compilableInstalledApps.isEmpty) || store.isInstalling)
                 }
+                #endif
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Baguette magique sur le Mac", systemImage: "wand.and.stars") {
+                        showsServerMaintenance = true
+                    }
+                    .help("Recompiler sur le Mac les apps dont le projet est plus récent, nettoyer les anciennes versions, mettre à jour les apps dans /Applications du Mac serveur, puis commiter et pousser les projets")
+                    .disabled(!store.isConnected)
+                }
+                if #available(iOS 26, macOS 26, *) {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+                #if os(macOS)
                 ToolbarItem(placement: .primaryAction) {
                     Button("Rafraîchir", systemImage: "arrow.clockwise") {
                         Task { await store.refresh() }
@@ -512,13 +524,6 @@ struct ContentView: View {
                         showsAddProject = true
                     }
                     .help("Scanner les projets Xcode du Mac et en compiler un nouveau")
-                    .disabled(!store.isConnected)
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Baguette magique sur le Mac", systemImage: "wand.and.stars") {
-                        showsServerMaintenance = true
-                    }
-                    .help("Recompiler sur le Mac les apps dont le projet est plus récent, nettoyer les anciennes versions, mettre à jour les apps dans /Applications du Mac serveur, puis commiter et pousser les projets")
                     .disabled(!store.isConnected)
                 }
                 ToolbarItem(placement: .primaryAction) {

@@ -4,9 +4,11 @@ import Foundation
 
 /// Apps qu'il ne faut pas quitter pendant qu'elles travaillent.
 nonisolated enum BusyApp {
-    /// rClaude lance chaque prompt dans un processus fils (`claude -p`, en local ou par SSH).
+    /// rClaude lance chaque prompt dans un processus fils (`claude -p`, en local ou par SSH). ClaudeRC lance
+    /// `claude rc`, qui n'a de fils que lorsqu'une session Remote Control travaille.
     static func isBusy(bundleIdentifier: String, pids: [Int32], processList: String) -> Bool {
-        guard bundleIdentifier == "com.epalzeolithe.rClaude" else { return false }
+        guard bundleIdentifier == "com.epalzeolithe.rClaude" || bundleIdentifier == "com.epalzeolithe.ClaudeRC" else { return false }
+        let isRC = bundleIdentifier == "com.epalzeolithe.ClaudeRC"
         var children: [Int32: [(pid: Int32, command: Substring)]] = [:]
         for line in processList.split(separator: "\n") {
             let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
@@ -18,7 +20,8 @@ nonisolated enum BusyApp {
         while let parent = pending.popLast() {
             guard seen.insert(parent).inserted else { continue }
             for child in children[parent] ?? [] {
-                if child.command.contains("claude -p") { return true }
+                if !isRC, child.command.contains("claude -p") { return true }
+                if isRC, child.command.contains("claude rc"), !(children[child.pid] ?? []).isEmpty { return true }
                 pending.append(child.pid)
             }
         }

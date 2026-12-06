@@ -30,6 +30,7 @@
 		<string>nzbpad</string>
 		<string>flightwall</string>
 		<string>prio</string>
+		<string>luciferpowerclient</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>

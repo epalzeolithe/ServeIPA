@@ -144,6 +144,20 @@ struct ServeIPAClientTests {
         #expect(!BusyApp.isBusy(bundleIdentifier: "test.app", pids: [200], processList: list))
     }
 
+    @Test func detectsClaudeRCSessionWorking() {
+        let list = """
+          400     1 /Applications/ClaudeRC.app/Contents/MacOS/ClaudeRC
+          401   400 /Users/drax/.local/bin/claude rc
+          500     1 /Applications/ClaudeRC.app/Contents/MacOS/ClaudeRC
+          501   500 /Users/drax/.local/bin/claude rc
+          502   501 claude --session abc
+        """
+        let rc = "com.epalzeolithe.ClaudeRC"
+        // `claude rc` seul est en attente de connexion ; avec un fils, une session travaille.
+        #expect(!BusyApp.isBusy(bundleIdentifier: rc, pids: [400], processList: list))
+        #expect(BusyApp.isBusy(bundleIdentifier: rc, pids: [500], processList: list))
+    }
+
     @Test func reportsWhyAnInstallationFails() async throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appending(path: "ServeIPAClientTests-\(UUID().uuidString)")
