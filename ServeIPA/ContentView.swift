@@ -390,6 +390,13 @@ private struct BuildList: View {
                     }
                 }
             }
+            // Même fond doux teinté que le client.
+            .scrollContentBackground(.hidden)
+            .background {
+                LinearGradient(colors: [Color.accentColor.opacity(0.14), Color.accentColor.opacity(0.03)],
+                               startPoint: .top, endPoint: .bottom)
+                    .background(.background)
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     Divider()
@@ -514,11 +521,11 @@ private struct BuildRow: View {
             if isLatest {
                 BuildIconView(build: build)
             } else {
-                Color.clear.frame(width: 36, height: 1)
+                Color.clear.frame(width: BuildIconView.size, height: 1)
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if isLatest { Text(build.name).font(.headline).lineLimit(1) }
+                    if isLatest { Text(build.name).font(.system(.headline, design: .rounded)).lineLimit(1) }
                     Text("\(build.version.isEmpty ? "—" : build.version) (\(build.build))")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -600,20 +607,26 @@ private struct BuildIconView: View {
     @State private var image: NSImage?
 
     private static let cache = NSCache<NSString, NSImage>()
+    /// Côté de l'icône ; les lignes des builds précédents s'alignent dessus (même rendu que le client).
+    static let size: CGFloat = 46
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.size * 0.225, style: .continuous)
         Group {
             if let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: "app.dashed")
                     .resizable().scaledToFit()
-                    .padding(6)
+                    .padding(10)
                     .foregroundStyle(.tertiary)
+                    .background(.quaternary.opacity(0.5))
             }
         }
-        .frame(width: 36, height: 36)
-        .clipShape(.rect(cornerRadius: 8, style: .continuous))
+        .frame(width: Self.size, height: Self.size)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
         .accessibilityHidden(true)
         .task(id: build.id) { await load() }
     }

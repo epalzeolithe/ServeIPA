@@ -15,10 +15,11 @@ nonisolated enum GitActions {
 
     /// Seul le dossier du projet est concerné, même quand le dépôt est plus large. Sans changement, un push est
     /// tout de même tenté : des commits peuvent attendre.
-    static func commit(folder: URL, message: String, push: Bool) -> GitActionResult {
-        guard run(["rev-parse", "--is-inside-work-tree"], in: folder).status == 0 else {
+    static func commit(folder projectFolder: URL, message: String, push: Bool) -> GitActionResult {
+        guard run(["rev-parse", "--is-inside-work-tree"], in: projectFolder).status == 0 else {
             return GitActionResult(succeeded: false, message: "Ce projet n’est pas dans un dépôt git.")
         }
+        let folder = trackedFolder(for: projectFolder)
         let added = run(["add", "-A", "--", "."], in: folder)
         guard added.status == 0 else { return failure("L’indexation a échoué.", added.output) }
 
@@ -41,6 +42,14 @@ nonisolated enum GitActions {
             return result
         }
         return GitActionResult(succeeded: true, message: "\(done) Push effectué.", committed: created)
+    }
+
+    /// Dossier où indexer. Un projet généré (CMake : `build-xcode`) vit dans un dossier ignoré par git, où `git add`
+    /// échoue : on indexe alors depuis la racine du dépôt.
+    private static func trackedFolder(for folder: URL) -> URL {
+        guard run(["check-ignore", "-q", "."], in: folder).status == 0 else { return folder }
+        let top = run(["rev-parse", "--show-toplevel"], in: folder).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return top.isEmpty ? folder : URL(fileURLWithPath: top, isDirectory: true)
     }
 
     /// Vrai si le dossier est dans un dépôt.

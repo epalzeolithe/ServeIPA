@@ -251,15 +251,27 @@ struct ContentView: View {
         let groups = groups
         return Section {
             ForEach(groups) { group in
-                if group.older.isEmpty {
-                    row(for: group.latest, isLatest: true)
-                } else {
-                    DisclosureGroup(isExpanded: expansionBinding(for: group.id)) {
-                        ForEach(group.older) { app in row(for: app, isLatest: false) }
-                    } label: {
-                        row(for: group.latest, isLatest: true, olderCount: group.older.count)
+                Group {
+                    if group.older.isEmpty {
+                        row(for: group.latest, isLatest: true)
+                    } else {
+                        DisclosureGroup(isExpanded: expansionBinding(for: group.id)) {
+                            ForEach(group.older) { app in row(for: app, isLatest: false) }
+                        } label: {
+                            row(for: group.latest, isLatest: true, olderCount: group.older.count)
+                        }
                     }
                 }
+                // Chaque app est une carte : plus d'air, pas de filet entre les lignes.
+                .padding(.vertical, 4)
+                .listRowSeparator(.hidden)
+                .listRowBackground(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(.regularMaterial)
+                        .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.separator.opacity(0.6)) }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, Platform.isMac ? 0 : 2)
+                )
             }
             if groups.isEmpty && store.isConnected {
                 ContentUnavailableView(searchText.isEmpty ? (Platform.isMac ? "Aucune app macOS" : "Aucun IPA disponible") : "Aucun résultat",
@@ -464,6 +476,14 @@ struct ContentView: View {
                 }
                 #endif
                 appsSection
+            }
+            // Fond doux teinté par la couleur d'accent, sous les sections.
+            .scrollContentBackground(.hidden)
+            .background {
+                LinearGradient(colors: [Color.accentColor.opacity(0.14), Color.accentColor.opacity(0.03)],
+                               startPoint: .top, endPoint: .bottom)
+                    .background(.background)
+                    .ignoresSafeArea()
             }
             .navigationTitle("ServeIPA Client")
             #if os(iOS)
@@ -715,7 +735,7 @@ private struct AppRow: View {
                         if isCompact && showsNewBadge { newDot }
                     }
             } else {
-                Color.clear.frame(width: 36, height: 1)
+                Color.clear.frame(width: AppIconView.size, height: 1)
             }
             VStack(alignment: .leading, spacing: 2) {
                 // Une seule ligne si tout tient (Mac, iPhone en paysage) ; sinon les badges passent sur leur
@@ -906,7 +926,7 @@ private struct AppRow: View {
     /// Nom de l'app, sur la ligne principale du groupe seulement.
     @ViewBuilder
     private var nameItem: some View {
-        if isLatest { Text(app.name).font(.headline).lineLimit(1) }
+        if isLatest { Text(app.name).font(.system(.headline, design: .rounded)).lineLimit(1) }
     }
 
     /// Petite icône animée tant que rClaude travaille sur ce projet.
@@ -990,8 +1010,9 @@ private struct AppRow: View {
         if showsNewBadge {
             Text("Nouveau")
                 .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(.tint, in: .capsule)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(LinearGradient(colors: [.accentColor, .accentColor.opacity(0.7)],
+                                           startPoint: .top, endPoint: .bottom), in: .capsule)
                 .foregroundStyle(.white)
                 .fixedSize()
                 .accessibilityLabel("Version plus récente disponible")
@@ -1360,20 +1381,27 @@ private struct AppIconView: View {
     @State private var image: PlatformImage?
 
     private static let cache = NSCache<NSURL, PlatformImage>()
+    /// Côté de l'icône ; les lignes des builds précédents s'alignent dessus.
+    static let size: CGFloat = 46
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.size * 0.225, style: .continuous)
         Group {
             if let image {
                 Image(platformImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: "app.dashed")
                     .resizable().scaledToFit()
-                    .padding(6)
+                    .padding(10)
                     .foregroundStyle(.tertiary)
+                    .background(.quaternary.opacity(0.5))
             }
         }
-        .frame(width: 36, height: 36)
-        .clipShape(.rect(cornerRadius: 8, style: .continuous))
+        .frame(width: Self.size, height: Self.size)
+        .clipShape(shape)
+        // Liseré fin et ombre douce : l'icône se détache du fond, en clair comme en sombre.
+        .overlay { shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
         .accessibilityHidden(true)
         .task(id: url) { await load() }
     }
