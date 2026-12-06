@@ -508,7 +508,7 @@ struct ContentView: View {
                 }
                 #endif
                 ToolbarItem(placement: .primaryAction) {
-                    Button("Ajouter un projet depuis le Mac", systemImage: "plus.app") {
+                    Button("Ajouter un projet depuis le Mac", systemImage: "magnifyingglass") {
                         showsAddProject = true
                     }
                     .help("Scanner les projets Xcode du Mac et en compiler un nouveau")
