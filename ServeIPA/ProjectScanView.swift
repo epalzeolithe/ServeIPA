@@ -7,10 +7,17 @@ struct ProjectScanView: View {
     /// Clés `IPAStore.addKey` cochées.
     @State private var selection: Set<String> = []
     @State private var showsServed = false
+    /// Mot clé : seuls les projets qui le contiennent sont listés.
+    @State private var filter = ""
 
     var body: some View {
         VStack(spacing: 0) {
             folderBar
+            Divider()
+            TextField("Filtrer les projets", text: $filter)
+                .textFieldStyle(.roundedBorder)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
             Divider()
             content
             if store.isAddingProjects || !addStates.isEmpty {
@@ -73,21 +80,27 @@ struct ProjectScanView: View {
         } else if store.scannedProjects.isEmpty {
             ContentUnavailableView("Aucun projet Xcode", systemImage: "magnifyingglass",
                                    description: Text("Aucun fichier .xcodeproj dans ce dossier (jusqu’à 3 niveaux)."))
+        } else if !filter.isEmpty && filtered(candidates).isEmpty && filtered(unusable).isEmpty
+                    && (!showsServed || filtered(served).isEmpty) {
+            ContentUnavailableView("Aucun résultat", systemImage: "magnifyingglass",
+                                   description: Text(filtered(served).isEmpty
+                                       ? "Aucun projet ne contient « \(filter) »."
+                                       : "Seules des apps déjà servies contiennent « \(filter) »."))
         } else {
             List {
-                if !candidates.isEmpty {
+                if !filtered(candidates).isEmpty {
                     Section("À ajouter") {
-                        ForEach(candidates) { row($0) }
+                        ForEach(filtered(candidates)) { row($0) }
                     }
                 }
-                if showsServed, !served.isEmpty {
+                if showsServed, !filtered(served).isEmpty {
                     Section("Déjà servies") {
-                        ForEach(served) { row($0) }
+                        ForEach(filtered(served)) { row($0) }
                     }
                 }
-                if !unusable.isEmpty {
+                if !filtered(unusable).isEmpty {
                     Section("Non compilables") {
-                        ForEach(unusable) { row($0) }
+                        ForEach(filtered(unusable)) { row($0) }
                     }
                 }
             }
@@ -288,6 +301,17 @@ struct ProjectScanView: View {
 
     private var unusable: [ScannedProject] {
         store.scannedProjects.filter { $0.problem != nil }
+    }
+
+    /// Projets dont le nom, le scheme, l'identifiant ou le dossier contient le mot clé (casse et accents ignorés).
+    private func filtered(_ projects: [ScannedProject]) -> [ScannedProject] {
+        let word = filter.trimmingCharacters(in: .whitespaces)
+        guard !word.isEmpty else { return projects }
+        return projects.filter { project in
+            [project.displayName, project.name, project.scheme, project.bundleIdentifier,
+             store.effectiveProjectsFolder.map { project.relativeFolder(to: $0) }]
+                .contains { $0?.localizedStandardContains(word) == true }
+        }
     }
 
     private var pendingSelection: [(project: ScannedProject, platform: IPABuild.Platform)] {

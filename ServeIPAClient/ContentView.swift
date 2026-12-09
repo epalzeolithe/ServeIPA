@@ -1519,6 +1519,18 @@ private struct AddProjectSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var starting: Set<String> = []
     @State private var addError: String?
+    /// Mot clé : seuls les projets qui le contiennent sont listés.
+    @State private var filter = ""
+
+    /// Projets dont le nom, le scheme, l'identifiant ou le dossier contient le mot clé (casse et accents ignorés).
+    private func filtered(_ projects: [RemoteProject]) -> [RemoteProject] {
+        let word = filter.trimmingCharacters(in: .whitespaces)
+        guard !word.isEmpty else { return projects }
+        return projects.filter { project in
+            [project.name, project.scheme, project.bundleIdentifier, project.folder]
+                .contains { $0?.localizedStandardContains(word) == true }
+        }
+    }
 
     private var addable: [RemoteProject] {
         store.remoteProjects.filter { $0.problem == nil && $0.platforms.contains { !$0.served } }
@@ -1547,14 +1559,25 @@ private struct AddProjectSheet: View {
                         if let addError {
                             Label(addError, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                         }
-                        if !addable.isEmpty {
-                            Section("À ajouter") { ForEach(addable) { row($0) } }
+                        if !filtered(addable).isEmpty {
+                            Section("À ajouter") { ForEach(filtered(addable)) { row($0) } }
                         }
-                        if !served.isEmpty {
-                            Section("Déjà servies") { ForEach(served) { row($0) } }
+                        if !filtered(served).isEmpty {
+                            Section("Déjà servies") { ForEach(filtered(served)) { row($0) } }
+                        }
+                        if filtered(addable).isEmpty && filtered(served).isEmpty {
+                            Text("Aucun projet ne contient « \(filter) ».").foregroundStyle(.secondary)
                         }
                     }
                 }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                TextField("Filtrer les projets", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.bar)
             }
             .navigationTitle("Ajouter un projet")
             .toolbar {
