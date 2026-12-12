@@ -749,6 +749,20 @@ private struct AppRow: View {
                         .lineLimit(Platform.isMac ? 1 : 2)
                 }
             }
+            #if os(iOS)
+            // Toucher le nom : « Lancer » si l'app peut l'être, sinon « Installer ».
+            .contentShape(.rect)
+            .onTapGesture {
+                guard isLatest else { return }
+                if isPresent {
+                    open()
+                } else if !isUpdateBlocked && !isWaitingForServer {
+                    install()
+                }
+            }
+            .accessibilityAddTraits(isLatest ? .isButton : [])
+            .accessibilityHint(isLatest ? (isPresent ? "Lancer l’app" : "Installer") : "")
+            #endif
             Spacer(minLength: 0)
             #if os(macOS)
             // Un seul rendu de verre pour les boutons de la ligne ; espacement nul : ils ne fusionnent pas.
@@ -1097,6 +1111,17 @@ private enum DisplayText {
 
 /// Bouton d'action d'une ligne : rond, aux styles natifs du système. Verre neutre à symbole coloré ; verre teinté
 /// plein pour l'action à faire ; symbole estompé si désactivé. Avant iOS 26, les styles bordés les remplacent.
+/// Sur iPad, les boutons de ligne (compiler, installer, lancer) sont plus gros.
+private enum RowActionMetrics {
+    @MainActor static var isPad: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        false
+        #endif
+    }
+}
+
 private struct RowActionButton: ViewModifier {
     let tint: Color
     var isProminent = false
@@ -1107,7 +1132,7 @@ private struct RowActionButton: ViewModifier {
     func body(content: Content) -> some View {
         styled(content.labelStyle(RowActionLabelStyle(color: color)))
             .buttonBorderShape(.circle)
-            .controlSize(Platform.isMac ? .large : .regular)
+            .controlSize(Platform.isMac || RowActionMetrics.isPad ? .large : .regular)
     }
 
     private var color: AnyShapeStyle {
@@ -1137,11 +1162,13 @@ private struct RowActionButton: ViewModifier {
 private struct RowActionLabelStyle: LabelStyle {
     let color: AnyShapeStyle
 
+    private var side: CGFloat { Platform.isMac ? 14 : RowActionMetrics.isPad ? 28 : 20 }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.icon
-            .font(.system(size: Platform.isMac ? 12 : 15, weight: .semibold))
+            .font(.system(size: Platform.isMac ? 12 : RowActionMetrics.isPad ? 21 : 15, weight: .semibold))
             .foregroundStyle(color)
-            .frame(width: Platform.isMac ? 14 : 20, height: Platform.isMac ? 14 : 20)
+            .frame(width: side, height: side)
             .accessibilityRepresentation { configuration.title }
     }
 }

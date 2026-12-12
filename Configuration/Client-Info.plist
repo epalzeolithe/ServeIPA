@@ -31,6 +31,7 @@
 		<string>flightwall</string>
 		<string>prio</string>
 		<string>luciferpowerclient</string>
+		<string>log</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
