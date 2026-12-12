@@ -351,6 +351,7 @@ final class OTAServer: @unchecked Sendable {
                 object["lastPush"] = gitDates[build.id]?.lastPush?.timeIntervalSince1970
                 object["lastCommitBuild"] = gitDates[build.id]?.commitBuild
                 object["lastPushBuild"] = gitDates[build.id]?.pushBuild
+                object["repositoryURL"] = gitDates[build.id]?.repositoryURL
                 object["isServer"] = build.platform == .macOS && build.bundleIdentifier == Bundle.main.bundleIdentifier
                 return object
             }

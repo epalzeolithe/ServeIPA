@@ -8,10 +8,36 @@ nonisolated struct ProjectGitDates: Equatable, Sendable {
     /// Numéro de build de l'app dans le commit concerné, quand il est connu.
     var commitBuild: Int?
     var pushBuild: Int?
+    /// Adresse web du dépôt distant (`origin`), pour l'ouvrir dans un navigateur.
+    var repositoryURL: String?
+
+    /// Adresse web d'un remote git : « git@github.com:user/repo.git », « ssh://git@host/user/repo.git » ou
+    /// « https://host/user/repo.git » donnent « https://host/user/repo ». Nil pour un chemin local ou un autre schéma.
+    static func webURL(remote: String) -> String? {
+        var text = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if let scp = text.firstMatch(of: #/^(?:[^@/\s]+@)?([^:/\s]+):(?!\/\/)(.+)$/#), !text.contains("://") {
+            text = "https://\(scp.1)/\(scp.2)"
+        } else if let ssh = text.firstMatch(of: #/^(?:ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)$/#) {
+            text = "https://\(ssh.1)/\(ssh.2)"
+        }
+        guard var components = URLComponents(string: text), let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", components.host?.isEmpty == false else { return nil }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        var path = components.path
+        if path.hasSuffix("/") { path.removeLast() }
+        if path.hasSuffix(".git") { path.removeLast(4) }
+        components.path = path
+        return components.string
+    }
 
     static func read(project: URL) -> ProjectGitDates {
         let folder = project.deletingLastPathComponent()
         var info = ProjectGitDates()
+        info.repositoryURL = git(["remote", "get-url", "origin"], in: folder).flatMap { webURL(remote: $0) }
         guard let head = git(["log", "-1", "--format=%H%x09%ct"], in: folder)?
             .trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t"),
               head.count == 2, let seconds = TimeInterval(head[1]) else { return info }

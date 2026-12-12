@@ -683,6 +683,7 @@ private struct AppRow: View {
     let commitDisabled: Bool
     let delete: () -> Void
 
+    @Environment(\.openURL) private var openURL
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -796,6 +797,10 @@ private struct AppRow: View {
                         Button("Stage, commit et push…", systemImage: "arrow.up.circle") { commit(true) }
                     }
                     .disabled(commitDisabled)
+                    if let repository = app.repositoryLink {
+                        Button(repository.host?.lowercased() == "github.com" ? "Ouvrir le dépôt GitHub" : "Ouvrir le dépôt Git",
+                               systemImage: "safari") { openURL(repository) }
+                    }
                 }
                 Button("Supprimer du serveur", systemImage: "trash", role: .destructive, action: delete)
             } label: {

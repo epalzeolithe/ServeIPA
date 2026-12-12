@@ -34,6 +34,15 @@ struct RemoteApp: Codable, Identifiable, Equatable {
     /// Numéro de build de l'app dans ce commit et dans le commit poussé.
     var lastCommitBuild: Int? = nil
     var lastPushBuild: Int? = nil
+    /// Page web du dépôt git du projet (GitHub…) ; absente hors dépôt, sans remote ou avec un serveur ancien.
+    var repositoryURL: String? = nil
+
+    /// Adresse du dépôt, seulement en http(s).
+    var repositoryLink: URL? {
+        guard let repositoryURL, let url = URL(string: repositoryURL),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
+    }
 
     var isMac: Bool { platform == "macOS" }
 
