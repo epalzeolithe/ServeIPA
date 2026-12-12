@@ -7,8 +7,20 @@
 
 import SwiftUI
 
+#if os(macOS)
+/// Fermer la fenêtre ne quitte pas l'app : le suivi des compilations continue (notifications) et un clic sur
+/// l'icône du Dock rouvre la fenêtre.
+final class ClientAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+#endif
+
 @main
 struct ServeIPAClientApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(ClientAppDelegate.self) private var appDelegate
+    #endif
+
     init() {
         ClientNotifications.shared.activate()
     }
