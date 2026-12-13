@@ -410,6 +410,11 @@ extension ClientStore {
             throw InstallError.noApp
         }
         let extracted = work.appending(path: name, directoryHint: .isDirectory)
+        // FinderInfo ou fpfs sur un bundle signé le rend invalide en vérification stricte (widgets, extensions).
+        let strip = Process()
+        strip.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        strip.arguments = ["-cr", extracted.path]
+        if (try? strip.run()) != nil { strip.waitUntilExit() }
         let found = installedInfo(extracted)?.identifier ?? "app sans identifiant"
         guard found == bundleIdentifier else { throw InstallError.wrongApp(expected: bundleIdentifier, found: found) }
         return extracted

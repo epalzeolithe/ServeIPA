@@ -96,12 +96,28 @@ enum IPARebuilder {
                 guard exported.contains(where: { $0.lowercased().hasSuffix(".ipa") }) else { throw RebuildError.ipaMissing }
             case .macOS:
                 guard exported.contains(where: { $0.hasSuffix(".app") }) else { throw RebuildError.macAppMissing }
+                // Le dossier des IPA est synchronisé (iCloud) : il ajoute FinderInfo aux bundles après la signature, ce
+                // qui la rend invalide en vérification stricte. Ces attributs ne font pas partie du sceau.
+                for app in exported where app.hasSuffix(".app") {
+                    stripExtendedAttributes(exportDirectory.appending(path: app, directoryHint: .isDirectory))
+                }
             }
         } catch {
             try? FileManager.default.removeItem(at: exportDirectory)
             throw error
         }
         return exportDirectory
+    }
+
+    /// Retire les attributs étendus d'un bundle (FinderInfo, fpfs…), sans toucher à son contenu signé.
+    nonisolated static func stripExtendedAttributes(_ bundle: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        process.arguments = ["-cr", bundle.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return }
+        process.waitUntilExit()
     }
 
     /// Archive Release puis export « debugging » (appareils enregistrés) pour une plateforme.
