@@ -11,6 +11,15 @@ import SwiftUI
 /// Fermer la fenêtre ne quitte pas l'app : le suivi des compilations continue (notifications) et un clic sur
 /// l'icône du Dock rouvre la fenêtre.
 final class ClientAppDelegate: NSObject, NSApplicationDelegate {
+    /// Magasin commun à toutes les fenêtres : il survit à leur fermeture, et deux fenêtres ne doublent ni le suivi
+    /// ni les notifications.
+    @MainActor static let store = ClientStore()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Suivi lancé une fois, indépendamment des fenêtres.
+        Task { @MainActor in await Self.store.monitor() }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 #endif

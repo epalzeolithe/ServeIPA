@@ -9,7 +9,11 @@ private typealias PlatformImage = NSImage
 #endif
 
 struct ContentView: View {
+    #if os(macOS)
+    @State private var store = ClientAppDelegate.store
+    #else
     @State private var store = ClientStore()
+    #endif
     @State private var searchText = ""
     @State private var showsSettings = false
     #if os(macOS)
@@ -630,10 +634,8 @@ struct ContentView: View {
             )) {
                 Button("OK") { store.errorMessage = nil }
             } message: { Text(store.errorMessage ?? "") }
-            #if os(macOS)
-            // Le suivi continue quand l'app passe derrière une autre, pour notifier la fin des compilations.
-            .task { await store.monitor() }
-            #else
+            // Mac : le suivi est lancé par l'app, indépendamment de la fenêtre (voir `ClientAppDelegate`).
+            #if !os(macOS)
             .task(id: scenePhase) {
                 if scenePhase == .active { await store.monitor() }
             }

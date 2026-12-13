@@ -111,6 +111,8 @@ enum SelfUpdater {
     rm -rf "$backup"
     if [ -e "$dest" ]; then mv "$dest" "$backup" || { start; exit 1; }; fi
     ditto "$new" "$dest" || restore
+    # FinderInfo, ajouté par la synchronisation du dossier des IPA, invalide la signature en vérification stricte.
+    /usr/bin/xattr -cr "$dest" 2>/dev/null
     start
 
     elapsed=0

@@ -1421,6 +1421,9 @@ final class IPAStore {
                 ])
             }
             try? fileManager.removeItem(at: backup)
+            // FinderInfo (ajouté par la synchronisation du dossier des IPA) invalide la signature en vérification
+            // stricte : l'app installée n'en garde pas.
+            IPARebuilder.stripExtendedAttributes(destination)
         } catch {
             try? fileManager.removeItem(at: destination)
             if hadPrevious { try? fileManager.moveItem(at: backup, to: destination) }
@@ -1996,7 +1999,8 @@ enum IPAMetadataReader {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         process.arguments = arguments
         process.standardOutput = output
-        process.standardError = Pipe()
+        // Jamais lue : un tube plein bloquerait unzip, et avec lui l'analyse du dossier.
+        process.standardError = FileHandle.nullDevice
         try process.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()

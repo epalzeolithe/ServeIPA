@@ -85,26 +85,26 @@ enum IPARebuilder {
         // Les apps macOS vont dans un dossier distinct suffixé « -macos ».
         let folderName = "\(scheme)\(platform == .macOS ? "-macos" : "") \(stamp.string(from: Date()))"
         let exportDirectory = ipaRoot.appending(path: folderName, directoryHint: .isDirectory)
-        do {
-            try await archiveAndExport(project: project, scheme: scheme,
-                                       destination: platform == .macOS ? "generic/platform=macOS" : "generic/platform=iOS",
-                                       label: platform.rawValue, work: work, exportPath: exportDirectory, log: log,
-                                       progress: progress)
-            let exported = (try? FileManager.default.contentsOfDirectory(atPath: exportDirectory.path)) ?? []
-            switch platform {
-            case .iOS:
-                guard exported.contains(where: { $0.lowercased().hasSuffix(".ipa") }) else { throw RebuildError.ipaMissing }
-            case .macOS:
-                guard exported.contains(where: { $0.hasSuffix(".app") }) else { throw RebuildError.macAppMissing }
-                // Le dossier des IPA est synchronisé (iCloud) : il ajoute FinderInfo aux bundles après la signature, ce
-                // qui la rend invalide en vérification stricte. Ces attributs ne font pas partie du sceau.
-                for app in exported where app.hasSuffix(".app") {
-                    stripExtendedAttributes(exportDirectory.appending(path: app, directoryHint: .isDirectory))
-                }
-            }
-        } catch {
-            try? FileManager.default.removeItem(at: exportDirectory)
-            throw error
+        // L'export est préparé hors du dossier des IPA, puis déplacé d'un coup : ce dossier est relu toutes les
+        // 5 secondes, et un export en cours d'écriture y serait proposé (et téléchargé) incomplet.
+        let staged = work.appending(path: "export", directoryHint: .isDirectory)
+        try await archiveAndExport(project: project, scheme: scheme,
+                                   destination: platform == .macOS ? "generic/platform=macOS" : "generic/platform=iOS",
+                                   label: platform.rawValue, work: work, exportPath: staged, log: log,
+                                   progress: progress)
+        let exported = (try? FileManager.default.contentsOfDirectory(atPath: staged.path)) ?? []
+        switch platform {
+        case .iOS:
+            guard exported.contains(where: { $0.lowercased().hasSuffix(".ipa") }) else { throw RebuildError.ipaMissing }
+        case .macOS:
+            guard exported.contains(where: { $0.hasSuffix(".app") }) else { throw RebuildError.macAppMissing }
+        }
+        try Task.checkCancellation()
+        try FileManager.default.moveItem(at: staged, to: exportDirectory)
+        // Le dossier des IPA est synchronisé (iCloud) : il ajoute FinderInfo aux bundles après la signature, ce
+        // qui la rend invalide en vérification stricte. Ces attributs ne font pas partie du sceau.
+        for app in exported where app.hasSuffix(".app") {
+            stripExtendedAttributes(exportDirectory.appending(path: app, directoryHint: .isDirectory))
         }
         return exportDirectory
     }

@@ -422,7 +422,7 @@ extension ClientStore {
             lastPollSucceeded = false
             guard serverUpdate?.jobID == update.jobID else { return }
             serverUpdate?.failures += 1
-            if update.failures >= Self.maximumUpdateFailures {
+            if (serverUpdate?.failures ?? 0) >= Self.maximumUpdateFailures {
                 finishServerUpdate(update.jobID, state: "failed",
                                    text: "Le serveur ne répond plus. Vérifiez ServeIPA sur le Mac.")
             } else {

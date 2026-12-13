@@ -913,6 +913,9 @@ final class ClientStore {
                 downloadMessage = "IPA reçu (\(ByteCountFormatter.string(fromByteCount: app.size, countStyle: .file))), pas encore installé."
             } catch is CancellationError {
                 if operationID == id { downloadMessage = "Téléchargement annulé." }
+            } catch where Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                // URLSession signale l'annulation par sa propre erreur : ce n'est pas un échec à afficher.
+                if operationID == id { downloadMessage = "Téléchargement annulé." }
             } catch {
                 if operationID == id {
                     downloadMessage = "Téléchargement échoué."
