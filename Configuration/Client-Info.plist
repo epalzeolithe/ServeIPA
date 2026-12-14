@@ -32,6 +32,7 @@
 		<string>prio</string>
 		<string>luciferpowerclient</string>
 		<string>log</string>
+		<string>memovol</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
