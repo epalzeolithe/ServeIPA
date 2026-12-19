@@ -502,7 +502,7 @@ final class ClientStore {
 
     /// Demande au Mac d'indexer et de valider le projet de l'app, puis de pousser si `push`. La demande prend place
     /// dans sa file et son résultat paraît dans le suivi ; un ancien serveur l'exécute aussitôt et répond à la fin.
-    func commit(_ app: RemoteApp, message: String, push: Bool) async {
+    func commit(_ app: RemoteApp, message: String, push: Bool, createRemote: String? = nil) async {
         let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             errorMessage = "Commit annulé : le message est vide."
@@ -517,6 +517,7 @@ final class ClientStore {
                                       URLQueryItem(name: "message", value: message),
                                       URLQueryItem(name: "push", value: push ? "1" : "0"),
                                       URLQueryItem(name: "queue", value: "1")]
+            if let createRemote { components?.queryItems?.append(URLQueryItem(name: "createRemote", value: createRemote)) }
             guard let url = components?.url else { throw ClientError.invalidAddress }
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = "POST"

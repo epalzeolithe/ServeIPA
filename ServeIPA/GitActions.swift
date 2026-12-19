@@ -6,6 +6,8 @@ nonisolated struct GitActionResult: Sendable {
     let message: String
     /// Un commit a été créé (même si le push a ensuite échoué).
     var committed = false
+    /// Le push est impossible faute de dépôt distant : on peut proposer de le créer sur GitHub.
+    var missingRemote = false
 }
 
 /// Indexe et valide les changements du dossier d'un projet, puis les pousse au besoin.
@@ -15,7 +17,8 @@ nonisolated enum GitActions {
 
     /// Seul le dossier du projet est concerné, même quand le dépôt est plus large. Sans changement, un push est
     /// tout de même tenté : des commits peuvent attendre.
-    static func commit(folder projectFolder: URL, message: String, push: Bool) -> GitActionResult {
+    static func commit(folder projectFolder: URL, message: String, push: Bool,
+                       createRemote: RemoteVisibility? = nil) -> GitActionResult {
         guard run(["rev-parse", "--is-inside-work-tree"], in: projectFolder).status == 0 else {
             return GitActionResult(succeeded: false, message: "Ce projet n’est pas dans un dépôt git.")
         }
@@ -35,6 +38,15 @@ nonisolated enum GitActions {
             created = true
         }
         guard push else { return GitActionResult(succeeded: true, message: done, committed: created) }
+        if !hasRemote(folder) {
+            guard let createRemote else {
+                var result = failure("\(done) Le push est impossible : ce dépôt n’a pas de remote.", "")
+                result.committed = created
+                result.missingRemote = true
+                return result
+            }
+            return createGitHubRepository(folder: folder, visibility: createRemote, done: done, committed: created)
+        }
         let pushed = run(["push"], in: folder)
         guard pushed.status == 0 else {
             var result = failure("\(done) Le push a échoué.", pushed.output)
@@ -57,6 +69,32 @@ nonisolated enum GitActions {
         run(["rev-parse", "--is-inside-work-tree"], in: folder).status == 0
     }
 
+    /// Visibilité du dépôt GitHub à créer.
+    enum RemoteVisibility: String, Sendable { case `private`, `public` }
+
+    /// Vrai si le dépôt a au moins un remote.
+    static func hasRemote(_ folder: URL) -> Bool {
+        !run(["remote"], in: folder).output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Crée le dépôt sur GitHub avec `gh`, en fait le remote « origin » et y pousse la branche courante.
+    private static func createGitHubRepository(folder: URL, visibility: RemoteVisibility, done: String,
+                                               committed: Bool) -> GitActionResult {
+        let top = run(["rev-parse", "--show-toplevel"], in: folder).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = top.isEmpty ? folder : URL(fileURLWithPath: top, isDirectory: true)
+        let created = run(gh: ["repo", "create", root.lastPathComponent, "--\(visibility.rawValue)",
+                               "--source", root.path, "--remote", "origin", "--push"], in: root)
+        guard created.status == 0 else {
+            var result = failure("\(done) La création du dépôt GitHub a échoué (gh est-il installé et connecté ?).",
+                                 created.output)
+            result.committed = committed
+            return result
+        }
+        return GitActionResult(succeeded: true,
+                               message: "\(done) Dépôt GitHub (\(visibility == .private ? "privé" : "public")) créé et poussé.",
+                               committed: committed)
+    }
+
     /// Vrai si la branche courante suit une branche distante, où pousser.
     static func hasUpstream(_ folder: URL) -> Bool {
         run(["rev-parse", "--symbolic-full-name", "@{upstream}"], in: folder).status == 0
@@ -68,6 +106,17 @@ nonisolated enum GitActions {
     }
 
     private static func run(_ arguments: [String], in folder: URL) -> (status: Int32, output: String) {
+        run(executable: "/usr/bin/git", arguments: ["-C", folder.path] + arguments)
+    }
+
+    /// `gh` vient de Homebrew.
+    private static func run(gh arguments: [String], in folder: URL) -> (status: Int32, output: String) {
+        let path = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let path else { return (-1, "gh (GitHub CLI) est introuvable.") }
+        return run(executable: path, arguments: arguments, directory: folder)
+    }
+
+    private static func run(executable: String, arguments: [String], directory: URL? = nil) -> (status: Int32, output: String) {
         let process = Process()
         // Un fichier plutôt qu'un tube : un ssh ou un hook resté en vie le garderait ouvert, et la lecture
         // attendrait sa fin bien après l'arrêt de git.
@@ -76,8 +125,9 @@ nonisolated enum GitActions {
         guard FileManager.default.createFile(atPath: log.path, contents: nil),
               let output = try? FileHandle(forWritingTo: log) else { return (-1, "Sortie de git impossible à écrire.") }
         defer { try? output.close() }
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", folder.path] + arguments
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
         var environment = ProcessInfo.processInfo.environment
         // Personne ne peut répondre à une demande de mot de passe : la commande échoue au lieu d'attendre.
         environment["GIT_TERMINAL_PROMPT"] = "0"

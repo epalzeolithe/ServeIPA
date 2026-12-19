@@ -30,6 +30,8 @@ struct ServeIPAClientApp: App {
     @NSApplicationDelegateAdaptor(ClientAppDelegate.self) private var appDelegate
     #endif
 
+    @AppStorage("forcesDarkMode") private var forcesDarkMode = false
+
     init() {
         ClientNotifications.shared.activate()
     }
@@ -37,6 +39,7 @@ struct ServeIPAClientApp: App {
     var body: some Scene {
         WindowGroup("ServeIPA Client") {
             ContentView()
+                .preferredColorScheme(forcesDarkMode ? .dark : nil)
                 #if os(macOS)
                 // Largeur sous laquelle les numéros d'une ligne ne tiendraient plus.
                 .frame(minWidth: 520)

@@ -16,10 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct ServeIPAApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     private var store: IPAStore { appDelegate.store }
+    @AppStorage("forcesDarkMode") private var forcesDarkMode = false
 
     var body: some Scene {
         WindowGroup("ServeIPA Serveur", id: "main") {
             ContentView(store: store)
+                .preferredColorScheme(forcesDarkMode ? .dark : nil)
         }
         .defaultSize(width: 820, height: 560)
 
@@ -29,6 +31,7 @@ struct ServeIPAApp: App {
 
         Settings {
             ServeIPASettingsView(store: store)
+                .preferredColorScheme(forcesDarkMode ? .dark : nil)
         }
     }
 }

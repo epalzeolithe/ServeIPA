@@ -122,6 +122,8 @@ struct RebuildJob: Decodable, Equatable, Identifiable {
     /// « maintenance » (baguette magique du Mac), « update » (ServeIPA) ou « git » (commit et push) ; absent sur
     /// les anciens serveurs.
     let kind: String?
+    /// Commit : le push a échoué faute de remote ; on peut proposer de créer le dépôt GitHub.
+    var needsRemote: Bool? = nil
     /// Baguette magique : ce que le Mac n'a pas fait.
     var remaining: [String]? = nil
     /// Reprise automatique : job dont celui-ci termine le travail.

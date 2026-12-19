@@ -14,6 +14,8 @@ nonisolated struct RebuildJob: Codable, Sendable {
     /// « rebuild » (une app), « maintenance » (baguette magique : recompilation, nettoyage, copie),
     /// « update » (mise à jour de ServeIPA) ou « git » (commit et push demandés par un client).
     var kind: String = "rebuild"
+    /// Commit : le push a échoué faute de remote ; le client peut proposer de créer le dépôt GitHub.
+    var needsRemote: Bool? = nil
     /// Baguette magique : ce qui n'a pas été fait.
     var remaining: [String]? = nil
     /// Reprise automatique : job dont celui-ci termine le travail.
@@ -27,6 +29,7 @@ nonisolated struct RebuildJob: Codable, Sendable {
             "step": step, "startedAt": startedAt.timeIntervalSince1970, "kind": kind
         ]
         object["error"] = error
+        object["needsRemote"] = needsRemote
         object["remaining"] = remaining
         object["followUpOf"] = followUpOf
         object["serverUpdateID"] = serverUpdateID
@@ -76,9 +79,9 @@ final class OTAServer: @unchecked Sendable {
     /// Lance la recompilation d'une app ; retourne l'identifiant du job, ou nil si une compilation est déjà en cours.
     var rebuildHandler: (@Sendable (IPABuild) async -> String?)?
     /// Indexe et valide le projet d'une app, puis pousse au besoin (`POST /api/v1/git?app=…&message=…&push=1`).
-    var gitHandler: (@Sendable (IPABuild, String, Bool) async -> GitActionResult)?
+    var gitHandler: (@Sendable (IPABuild, String, Bool, String?) async -> GitActionResult)?
     /// Met la même action en file (`queue=1`) ; retourne l'identifiant du job, ou nil si elle est refusée.
-    var gitQueueHandler: (@Sendable (IPABuild, String, Bool) async -> String?)?
+    var gitQueueHandler: (@Sendable (IPABuild, String, Bool, String?) async -> String?)?
     /// Lance la baguette magique (`POST /api/v1/maintenance`, avec `git=1` pour commiter et pousser) ; retourne l'identifiant du job, ou nil si le Mac est occupé.
     var maintenanceHandler: (@Sendable (Bool) async -> String?)?
     /// Commite et pousse ce qu'une baguette a laissé (`POST /api/v1/maintenance/commit`).
@@ -497,10 +500,12 @@ final class OTAServer: @unchecked Sendable {
                 return
             }
             let push = Self.queryValue("push", in: query) == "1"
+            // `createRemote=private|public` : crée le dépôt GitHub si le projet n'a pas de remote.
+            let createRemote = Self.queryValue("createRemote", in: query).flatMap { GitActions.RemoteVisibility(rawValue: $0)?.rawValue }
             // Sans `queue=1` (anciens clients), la réponse attend la fin de git.
             if Self.queryValue("queue", in: query) == "1", let gitQueueHandler {
                 Task {
-                    if let jobID = await gitQueueHandler(build, message, push) {
+                    if let jobID = await gitQueueHandler(build, message, push, createRemote) {
                         self.sendJSON(["id": jobID], status: "202 Accepted", on: connection)
                     } else {
                         self.sendJSON(["error": "Le Mac ne peut pas accepter cette demande pour le moment."],
@@ -510,7 +515,7 @@ final class OTAServer: @unchecked Sendable {
                 return
             }
             Task {
-                let result = await gitHandler(build, message, push)
+                let result = await gitHandler(build, message, push, createRemote)
                 self.sendJSON([result.succeeded ? "message" : "error": result.message],
                               status: result.succeeded ? "200 OK" : "409 Conflict", on: connection)
             }

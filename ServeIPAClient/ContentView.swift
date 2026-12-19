@@ -16,6 +16,8 @@ struct ContentView: View {
     #endif
     @State private var searchText = ""
     @State private var showsSettings = false
+    /// Mode sombre forcé ; sinon l'apparence suit le système (voir `ServeIPAClientApp`).
+    @AppStorage("forcesDarkMode") private var forcesDarkMode = false
     #if os(macOS)
     @State private var showsUpdateAll = false
     #endif
@@ -26,6 +28,8 @@ struct ContentView: View {
     @State private var appToDelete: RemoteApp?
     @State private var gitRequest: (app: RemoteApp, push: Bool)?
     @State private var commitMessage = ""
+    /// Commit dont le push a échoué faute de remote : propose de créer le dépôt GitHub.
+    @State private var remoteRequest: RebuildJob?
     @Environment(\.scenePhase) private var scenePhase
 
     private var filteredApps: [RemoteApp] {
@@ -112,6 +116,7 @@ struct ContentView: View {
 
     private func jobRow(_ job: RebuildJob) -> some View {
         RebuildStatusRow(job: job, macName: store.serverMacName,
+                         createRemote: job.needsRemote == true ? { remoteRequest = job } : nil,
                          cancel: { Task { await store.cancel(job) } },
                          showLog: { logJob = job },
                          dismiss: { store.dismiss(job) })
@@ -551,6 +556,10 @@ struct ContentView: View {
                     .disabled(!store.isConnected)
                 }
                 ToolbarItem(placement: .primaryAction) {
+                    Toggle("Mode sombre", systemImage: forcesDarkMode ? "moon.fill" : "moon", isOn: $forcesDarkMode)
+                        .help("Forcer le mode sombre")
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Button("Réglages", systemImage: "gear") { showsSettings = true }
                 }
             }
@@ -613,6 +622,24 @@ struct ContentView: View {
                 Button("Annuler", role: .cancel) { gitRequest = nil }
             } message: { request in
                 Text("Tous les fichiers modifiés ou nouveaux du projet « \(request.app.name) » seront ajoutés au commit sur le Mac serveur\(request.push ? ", puis poussés vers le dépôt distant" : ""). Si le Mac est occupé ou qu’un prompt rClaude tourne sur ce projet, la demande attend son tour et inclut les changements faits entre-temps.")
+            }
+            .confirmationDialog("Créer le dépôt GitHub ?", isPresented: Binding(
+                get: { remoteRequest != nil }, set: { if !$0 { remoteRequest = nil } }
+            ), titleVisibility: .visible, presenting: remoteRequest) { job in
+                ForEach([("Créer un dépôt privé", "private"), ("Créer un dépôt public", "public")], id: \.1) { label, visibility in
+                    Button(label) {
+                        remoteRequest = nil
+                        guard let app = store.latestApps.first(where: { $0.name == job.app && $0.platform == job.platform }) else {
+                            store.errorMessage = "App introuvable : actualisez la liste."
+                            return
+                        }
+                        store.dismiss(job)
+                        Task { await store.commit(app, message: "Mise à jour", push: true, createRemote: visibility) }
+                    }
+                }
+                Button("Annuler", role: .cancel) { remoteRequest = nil }
+            } message: { job in
+                Text("Le projet « \(job.app) » n’a pas de dépôt distant. Le Mac serveur peut en créer un sur GitHub (avec gh), y pousser le projet et l’enregistrer comme remote « origin ».")
             }
             .confirmationDialog("Commiter et pousser ?", isPresented: $showsPendingCommit, titleVisibility: .visible) {
                 Button("Commiter et pousser") { Task { await store.commitPendingMaintenance() } }
@@ -752,20 +779,6 @@ private struct AppRow: View {
                         .lineLimit(Platform.isMac ? 1 : 2)
                 }
             }
-            #if os(iOS)
-            // Toucher le nom : « Lancer » si l'app peut l'être, sinon « Installer ».
-            .contentShape(.rect)
-            .onTapGesture {
-                guard isLatest else { return }
-                if isPresent {
-                    open()
-                } else if !isUpdateBlocked && !isWaitingForServer {
-                    install()
-                }
-            }
-            .accessibilityAddTraits(isLatest ? .isButton : [])
-            .accessibilityHint(isLatest ? (isPresent ? "Lancer l’app" : "Installer") : "")
-            #endif
             Spacer(minLength: 0)
             #if os(macOS)
             // Un seul rendu de verre pour les boutons de la ligne ; espacement nul : ils ne fusionnent pas.
@@ -813,6 +826,18 @@ private struct AppRow: View {
             .buttonStyle(.borderless)
         }
         .padding(.vertical, 1)
+        // Toucher la ligne : « Lancer » si l'app peut l'être ; sur iOS, sinon « Installer ». Les boutons gardent la priorité.
+        .contentShape(.rect)
+        .onTapGesture {
+            guard isLatest else { return }
+            if isPresent {
+                open()
+            } else if !Platform.isMac && !isUpdateBlocked && !isWaitingForServer {
+                install()
+            }
+        }
+        .accessibilityAddTraits(isLatest ? .isButton : [])
+        .accessibilityHint(isLatest ? (isPresent ? "Lancer l’app" : (Platform.isMac ? "" : "Installer")) : "")
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.accentColor.opacity(isFlashing ? 0.35 : 0))
@@ -1279,6 +1304,8 @@ private struct ConnectionShield: View {
 private struct RebuildStatusRow: View {
     let job: RebuildJob
     let macName: String
+    /// Renseigné quand le push a échoué faute de remote.
+    var createRemote: (() -> Void)?
     let cancel: () -> Void
     let showLog: () -> Void
     let dismiss: () -> Void
@@ -1320,6 +1347,9 @@ private struct RebuildStatusRow: View {
             // Une demande en file n'a pas encore de journal.
             if job.state != "queued" {
                 button("Voir le journal", systemImage: "doc.text", action: showLog)
+            }
+            if let createRemote {
+                button("Créer le dépôt GitHub…", systemImage: "plus.circle", action: createRemote)
             }
             if job.isFinished {
                 button("Fermer", systemImage: "xmark.circle.fill", action: dismiss)

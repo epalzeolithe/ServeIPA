@@ -436,7 +436,7 @@ final class IPAStore {
 
     /// Stage et commit (puis push) immédiats, pour les clients qui attendent la réponse. Refusé si le Mac est occupé
     /// ou pendant un prompt.
-    func runGitAction(_ build: IPABuild, message: String, push: Bool) async -> GitActionResult {
+    func runGitAction(_ build: IPABuild, message: String, push: Bool, createRemote: String? = nil) async -> GitActionResult {
         guard !isBusy else {
             return GitActionResult(succeeded: false, message: "Le Mac est occupé (compilation ou autre action git).")
         }
@@ -445,7 +445,7 @@ final class IPAStore {
         guard !isCompilationBlocked(build) else { return blocked }
         isRunningGitAction = true
         defer { isRunningGitAction = false }
-        switch await attemptGitAction(build, message: message, push: push) {
+        switch await attemptGitAction(build, message: message, push: push, createRemote: createRemote) {
         case .done(let result): return result
         case .promptRunning: return blocked
         }
@@ -453,10 +453,10 @@ final class IPAStore {
 
     /// Met en file le commit (et push) demandé par un client ; retourne l'identifiant du job. Il attend son tour et,
     /// le cas échéant, la fin du prompt rClaude sur le projet.
-    func startRemoteGitAction(_ build: IPABuild, message: String, push: Bool) -> String? {
+    func startRemoteGitAction(_ build: IPABuild, message: String, push: Bool, createRemote: String? = nil) -> String? {
         let request = { (jobID: String) in
             QueuedGitRequest(jobID: jobID, bundleIdentifier: build.bundleIdentifier, platform: build.platform.rawValue,
-                             app: build.name, message: message, push: push, date: Date())
+                             app: build.name, message: message, push: push, createRemote: createRemote, date: Date())
         }
         return enqueue(app: build.name, platform: build.platform.rawValue, kind: "git", key: request("").key,
                        isReady: gitReadiness(build, names: []), git: request) { [weak self] jobID in
@@ -490,7 +490,7 @@ final class IPAStore {
                              step: request.push ? String(localized: "Commit et push…") : String(localized: "Commit…"),
                              error: nil, startedAt: Date(), kind: "git")
         switch await attemptGitAction(build, message: request.message, push: request.push,
-                                      onStart: { self.beginJob(job) }) {
+                                      createRemote: request.createRemote, onStart: { self.beginJob(job) }) {
         case .promptRunning(let names):
             var waiting = request
             waiting.names = names
@@ -503,13 +503,14 @@ final class IPAStore {
                 $0.state = result.succeeded ? "succeeded" : "failed"
                 $0.step = result.message
                 $0.error = result.succeeded ? nil : result.message
+                $0.needsRemote = result.missingRemote ? true : nil
             }
         }
     }
 
     /// Cherche le projet, vérifie qu'aucun prompt ne tourne dessus, puis lance git. L'appelant réserve le Mac
     /// (`isRunningGitAction`).
-    private func attemptGitAction(_ build: IPABuild, message: String, push: Bool,
+    private func attemptGitAction(_ build: IPABuild, message: String, push: Bool, createRemote: String? = nil,
                                   onStart: () -> Void = {}) async -> GitAttempt {
         guard let folderURL, let devRoot = effectiveProjectsFolder else {
             return .done(GitActionResult(succeeded: false, message: "Le dossier des projets n’est pas choisi sur le Mac."))
@@ -532,7 +533,8 @@ final class IPAStore {
             }
             onStart()
             result = await Task.detached {
-                GitActions.commit(folder: folder, message: message, push: push)
+                GitActions.commit(folder: folder, message: message, push: push,
+                                  createRemote: createRemote.flatMap(GitActions.RemoteVisibility.init(rawValue:)))
             }.value
         } catch {
             result = GitActionResult(succeeded: false, message: error.localizedDescription)
@@ -1485,12 +1487,12 @@ final class IPAStore {
             newServer.rebuildHandler = { [weak self] build in
                 await self?.startRemoteRebuild(build)
             }
-            newServer.gitHandler = { [weak self] build, message, push in
-                await self?.runGitAction(build, message: message, push: push)
+            newServer.gitHandler = { [weak self] build, message, push, createRemote in
+                await self?.runGitAction(build, message: message, push: push, createRemote: createRemote)
                     ?? GitActionResult(succeeded: false, message: "ServeIPA n’est pas disponible.")
             }
-            newServer.gitQueueHandler = { [weak self] build, message, push in
-                await self?.startRemoteGitAction(build, message: message, push: push)
+            newServer.gitQueueHandler = { [weak self] build, message, push, createRemote in
+                await self?.startRemoteGitAction(build, message: message, push: push, createRemote: createRemote)
             }
             newServer.maintenanceHandler = { [weak self] commitAndPush in
                 await self?.startRemoteMaintenance(commitAndPush: commitAndPush)

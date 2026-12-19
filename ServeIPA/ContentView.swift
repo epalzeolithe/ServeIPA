@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var showsProjectScan = false
     @State private var showsCommitConfirmation = false
     @State private var searchText = ""
+    /// Mode sombre forcé ; sinon l'apparence suit le système (voir `ServeIPAApp`).
+    @AppStorage("forcesDarkMode") private var forcesDarkMode = false
 
     /// Builds de la plateforme choisie qui correspondent à la recherche (nom, identifiant, version, build).
     private var visibleBuilds: [IPABuild] {
@@ -144,6 +146,10 @@ struct ContentView: View {
                     Task { await store.refresh() }
                 }
                 .disabled(store.folderURL == nil || store.isScanning)
+            }
+            ToolbarItem {
+                Toggle("Mode sombre", systemImage: forcesDarkMode ? "moon.fill" : "moon", isOn: $forcesDarkMode)
+                    .help("Forcer le mode sombre")
             }
             ToolbarItem {
                 Button("Mettre à jour et nettoyer", systemImage: "wand.and.sparkles") {

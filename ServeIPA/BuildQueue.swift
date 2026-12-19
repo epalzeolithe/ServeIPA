@@ -61,11 +61,13 @@ nonisolated struct QueuedGitRequest: Codable, Equatable, Sendable {
     let app: String
     let message: String
     let push: Bool
+    /// « private » ou « public » : crée le dépôt GitHub s'il n'a pas de remote.
+    var createRemote: String? = nil
     /// Noms sous lesquels un prompt peut désigner le projet, en plus de ceux de l'app.
     var names: [String] = []
     let date: Date
 
-    var key: String { "git/\(push)/\(bundleIdentifier)/\(message)" }
+    var key: String { "git/\(push)/\(createRemote ?? "")/\(bundleIdentifier)/\(message)" }
 }
 
 /// Demande d'un client en attente de son tour.
