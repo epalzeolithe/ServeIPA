@@ -16,12 +16,13 @@ struct ContentView: View {
     #endif
     @State private var searchText = ""
     @State private var showsSettings = false
+    /// Affichage en mosaïque (cartes) plutôt qu'en liste.
+    @AppStorage("mosaicMode") private var isMosaic = false
     /// Mode sombre forcé ; sinon l'apparence suit le système (voir `ServeIPAClientApp`).
     @AppStorage("forcesDarkMode") private var forcesDarkMode = false
     #if os(macOS)
     @State private var showsUpdateAll = false
     #endif
-    @State private var showsServerMaintenance = false
     @State private var showsPendingCommit = false
     @State private var showsAddProject = false
     @State private var logJob: RebuildJob?
@@ -212,7 +213,7 @@ struct ContentView: View {
         .accessibilityLabel(label)
     }
 
-    private func row(for app: RemoteApp, isLatest: Bool, olderCount: Int = 0) -> some View {
+    private func row(for app: RemoteApp, isLatest: Bool, olderCount: Int = 0, tile: Bool = false) -> some View {
         #if os(macOS)
         let record = store.installedApp(app)?.record
         #else
@@ -244,7 +245,8 @@ struct ContentView: View {
                           gitRequest = (app, push)
                       },
                       commitDisabled: !store.isConnected || store.committingAppIDs.contains(app.id),
-                      delete: { appToDelete = app })
+                      delete: { appToDelete = app },
+                      isTile: tile)
             #if os(macOS)
             // Double-clic : ouvre l'app installée dans Applications (pas le build du serveur).
             .simultaneousGesture(TapGesture(count: 2).onEnded {
@@ -259,7 +261,24 @@ struct ContentView: View {
     private var appsSection: some View {
         let groups = groups
         return Section {
-            ForEach(groups) { group in
+            if isMosaic && !groups.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: Platform.isMac ? 210 : 165), spacing: 12, alignment: .top)],
+                          spacing: 12) {
+                    ForEach(groups) { group in
+                        row(for: group.latest, isLatest: true, olderCount: group.older.count, tile: true)
+                            .padding(12)
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(.regularMaterial)
+                                    .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.separator.opacity(0.6)) }
+                            )
+                    }
+                }
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            }
+            ForEach(isMosaic ? [] : groups) { group in
                 Group {
                     if group.older.isEmpty {
                         row(for: group.latest, isLatest: true)
@@ -531,7 +550,7 @@ struct ContentView: View {
                 #endif
                 ToolbarItem(placement: .primaryAction) {
                     Button("Baguette magique sur le Mac", systemImage: "wand.and.stars") {
-                        showsServerMaintenance = true
+                        Task { await store.runServerMaintenance() }
                     }
                     .help("Recompiler sur le Mac les apps dont le projet est plus récent, nettoyer les anciennes versions, mettre à jour les apps dans /Applications du Mac serveur, puis commiter et pousser les projets")
                     .disabled(!store.isConnected)
@@ -556,6 +575,10 @@ struct ContentView: View {
                     .disabled(!store.isConnected)
                 }
                 ToolbarItem(placement: .primaryAction) {
+                    Toggle("Mosaïque", systemImage: isMosaic ? "square.grid.2x2.fill" : "square.grid.2x2", isOn: $isMosaic)
+                        .help("Afficher les apps en mosaïque")
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Toggle("Mode sombre", systemImage: forcesDarkMode ? "moon.fill" : "moon", isOn: $forcesDarkMode)
                         .help("Forcer le mode sombre")
                 }
@@ -566,20 +589,6 @@ struct ContentView: View {
             .sheet(isPresented: $showsSettings) { ClientSettings(store: store) }
             .sheet(isPresented: $showsAddProject) { AddProjectSheet(store: store) }
             .sheet(item: $logJob) { BuildLogSheet(store: store, job: $0) }
-            .confirmationDialog("Lancer la baguette magique sur le Mac ?", isPresented: $showsServerMaintenance,
-                                titleVisibility: .visible) {
-                Button(Platform.isMac ? "Recompiler, nettoyer, commit, push puis installer"
-                       : "Recompiler, nettoyer, commit et push") {
-                    Task { await store.runServerMaintenance() }
-                }
-            } message: {
-                let server = "Sur le Mac serveur : recompilation des apps dépassées, suppression définitive des anciennes versions, mise à jour de ses apps macOS dans /Applications, puis commit de tous les fichiers modifiés ou nouveaux de chaque projet et push."
-                #if os(macOS)
-                Text("L’installation sur ce Mac sera faite après la compilation : les apps installées ici seront mises à jour, et celles qui sont ouvertes seront quittées puis relancées.\n\n\(server)")
-                #else
-                Text("\(server)\n\nRien n’est installé sur cet appareil : la liste des apps à installer s’affiche ensuite.")
-                #endif
-            }
             #if os(macOS)
             .confirmationDialog("Mettre à jour les apps installées ?", isPresented: $showsUpdateAll,
                                 titleVisibility: .visible) {
@@ -711,6 +720,8 @@ private struct AppRow: View {
     let commit: (Bool) -> Void
     let commitDisabled: Bool
     let delete: () -> Void
+    /// Disposition en carte (mode mosaïque).
+    var isTile = false
 
     @Environment(\.openURL) private var openURL
     #if os(iOS)
@@ -758,6 +769,31 @@ private struct AppRow: View {
     }
 
     var body: some View {
+        Group {
+            if isTile { tileContent } else { rowContent }
+        }
+        .padding(.vertical, 1)
+        // Toucher la ligne : « Lancer » si l'app peut l'être ; sur iOS, sinon « Installer ». Les boutons gardent la priorité.
+        .contentShape(.rect)
+        .onTapGesture {
+            guard isLatest else { return }
+            if isPresent {
+                open()
+            } else if !Platform.isMac && !isUpdateBlocked && !isWaitingForServer {
+                install()
+            }
+        }
+        .accessibilityAddTraits(isLatest ? .isButton : [])
+        .accessibilityHint(isLatest ? (isPresent ? "Lancer l’app" : (Platform.isMac ? "" : "Installer")) : "")
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(isFlashing ? 0.35 : 0))
+                .padding(.horizontal, -6)
+                .padding(.vertical, -3)
+        )
+    }
+
+    private var rowContent: some View {
         HStack(spacing: 10) {
             if isLatest {
                 AppIconView(url: iconURL)
@@ -788,62 +824,77 @@ private struct AppRow: View {
             #else
             HStack(spacing: 8) { actionButtons }
             #endif
-            Menu {
-                // En tête du menu : le nom de l’app (plus parlant que son identifiant de bundle).
-                Section(app.name) {
-                    if !Platform.isMac {
-                        Button(downloading ? "Téléchargement…" : "Télécharger le fichier IPA",
-                               systemImage: "arrow.down.doc", action: download)
-                            .disabled(downloadDisabled)
-                    }
-                    // Sur iOS, l'ouverture par schéma d'URL n'est pas proposée ; sur Mac, ouvre l'app installée.
-                    if Platform.isMac && isPresent {
-                        Button("Ouvrir l’app", systemImage: "arrow.up.forward.app", action: open)
-                        Button("Afficher dans le Finder", systemImage: "folder", action: reveal)
-                    }
-                }
-                // Toujours proposé : permet de forcer une compilation quand le bouton de la ligne est grisé.
-                Button("Forcer la recompilation", systemImage: "hammer", action: rebuild)
-                    .disabled(rebuildDisabled)
-                // Le projet est commun à tous les builds : proposé sur la ligne principale seulement.
-                if isLatest {
-                    Section("Git") {
-                        Button("Stage et commit…", systemImage: "checkmark.circle") { commit(false) }
-                        Button("Stage, commit et push…", systemImage: "arrow.up.circle") { commit(true) }
-                    }
-                    .disabled(commitDisabled)
-                    if let repository = app.repositoryLink {
-                        Button(repository.host?.lowercased() == "github.com" ? "Ouvrir le dépôt GitHub" : "Ouvrir le dépôt Git",
-                               systemImage: "safari") { openURL(repository) }
-                    }
-                }
-                Button("Supprimer du serveur", systemImage: "trash", role: .destructive, action: delete)
-            } label: {
-                Label("Options", systemImage: "ellipsis.circle")
-                    .labelStyle(.iconOnly)
-                    .imageScale(.large)
-            }
-            .buttonStyle(.borderless)
+            optionsMenu
         }
-        .padding(.vertical, 1)
-        // Toucher la ligne : « Lancer » si l'app peut l'être ; sur iOS, sinon « Installer ». Les boutons gardent la priorité.
-        .contentShape(.rect)
-        .onTapGesture {
-            guard isLatest else { return }
-            if isPresent {
-                open()
-            } else if !Platform.isMac && !isUpdateBlocked && !isWaitingForServer {
-                install()
+    }
+
+    private var optionsMenu: some View {
+        Menu {
+            // En tête du menu : le nom de l’app (plus parlant que son identifiant de bundle).
+            Section(app.name) {
+                if !Platform.isMac {
+                    Button(downloading ? "Téléchargement…" : "Télécharger le fichier IPA",
+                           systemImage: "arrow.down.doc", action: download)
+                        .disabled(downloadDisabled)
+                }
+                // Sur iOS, l'ouverture par schéma d'URL n'est pas proposée ; sur Mac, ouvre l'app installée.
+                if Platform.isMac && isPresent {
+                    Button("Ouvrir l’app", systemImage: "arrow.up.forward.app", action: open)
+                    Button("Afficher dans le Finder", systemImage: "folder", action: reveal)
+                }
             }
+            // Toujours proposé : permet de forcer une compilation quand le bouton de la ligne est grisé.
+            Button("Forcer la recompilation", systemImage: "hammer", action: rebuild)
+                .disabled(rebuildDisabled)
+            // Le projet est commun à tous les builds : proposé sur la ligne principale seulement.
+            if isLatest {
+                Section("Git") {
+                    Button("Stage et commit…", systemImage: "checkmark.circle") { commit(false) }
+                    Button("Stage, commit et push…", systemImage: "arrow.up.circle") { commit(true) }
+                }
+                .disabled(commitDisabled)
+                if let repository = app.repositoryLink {
+                    Button(repository.host?.lowercased() == "github.com" ? "Ouvrir le dépôt GitHub" : "Ouvrir le dépôt Git",
+                           systemImage: "safari") { openURL(repository) }
+                }
+            }
+            Button("Supprimer du serveur", systemImage: "trash", role: .destructive, action: delete)
+        } label: {
+            Label("Options", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+                .imageScale(.large)
         }
-        .accessibilityAddTraits(isLatest ? .isButton : [])
-        .accessibilityHint(isLatest ? (isPresent ? "Lancer l’app" : (Platform.isMac ? "" : "Installer")) : "")
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.accentColor.opacity(isFlashing ? 0.35 : 0))
-                .padding(.horizontal, -6)
-                .padding(.vertical, -3)
-        )
+        .buttonStyle(.borderless)
+    }
+
+    /// Mosaïque : une carte verticale par app (icône, nom, numéros, boutons). Les builds précédents n'y figurent pas.
+    private var tileContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                AppIconView(url: iconURL)
+                    .overlay(alignment: .topTrailing) { if showsNewBadge { newDot } }
+                Spacer(minLength: 0)
+                optionsMenu
+            }
+            Text(app.name)
+                .font(.system(.headline, design: .rounded))
+                .lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) { versionNumbers(font: .caption) }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                activityItems
+            }
+            Spacer(minLength: 0)
+            #if os(macOS)
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 6) { actionButtons }
+            }
+            #else
+            HStack(spacing: 8) { actionButtons }
+            #endif
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Compiler, Installer et Lancer.
